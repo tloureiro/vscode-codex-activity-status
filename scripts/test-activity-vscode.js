@@ -7,10 +7,14 @@ const assert = require('node:assert/strict');
 const { runTests } = require('@vscode/test-electron');
 const { Client } = require('../research/hooks/rpc');
 const { ProjectHooks } = require('../src/project-hooks');
+const { installedExtension } = require('./update-sources');
 
 async function main() {
   const project = path.resolve(__dirname, '..');
-  const references = JSON.parse(fs.readFileSync(path.join(project, 'sources/manifest.json')));
+  const extension = installedExtension();
+  const architecture = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+  const binary = path.join(extension, 'bin', 'macos-' + architecture, 'codex');
+  fs.accessSync(binary, fs.constants.X_OK);
   const root = fs.mkdtempSync('/private/tmp/codex-activity-vscode-');
   const workspace = path.join(root, 'project');
   const home = path.join(root, 'codex-home');
@@ -18,6 +22,7 @@ async function main() {
     workspace,
     home,
     path.join(root, 'user/User'),
+    path.join(root, 'observer/User'),
     path.join(root, 'extensions'),
   ])
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -107,7 +112,14 @@ async function main() {
     path.join(home, 'config.toml'),
     `model = "mock-model"\nmodel_provider = "fixture"\napproval_policy = "on-request"\nsandbox_mode = "read-only"\ncli_auth_credentials_store = "file"\n[analytics]\nenabled = false\n[features]\nplugins = false\n[model_providers.fixture]\nname = "Local product fixture"\nbase_url = "${fixtureUrl}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nsupports_websockets = false\nrequest_max_retries = 0\nstream_max_retries = 0\n[projects.${JSON.stringify(workspace)}]\ntrust_level = "trusted"\n`,
   );
-  const installer = new ProjectHooks(workspace, project);
+  const previousBuild = path.join(root, 'previous-build');
+  fs.mkdirSync(path.join(previousBuild, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(previousBuild, 'src/activity-helper.js'),
+    fs.readFileSync(path.join(project, 'src/activity-helper.js'), 'utf8') +
+      '\n// Earlier fixture helper.\n',
+  );
+  const installer = new ProjectHooks(workspace, previousBuild, { release: '0.5.1' });
   // Deterministic stand-ins for global sounds: exercise the real Stop and
   // PermissionRequest dispatch without playing audio during automated tests.
   fs.appendFileSync(
@@ -119,7 +131,7 @@ async function main() {
       )
       .join(''),
   );
-  const manifest = installer.install(installer.plan(process.execPath));
+  const manifest = installer.install(installer.plan(process.execPath, { maintainHelper: true }));
   const profile = path.join(root, 'isolation.sb');
   fs.writeFileSync(
     profile,
@@ -142,26 +154,21 @@ async function main() {
   let client;
   console.log('Disposable product test: ' + root);
   try {
-    client = new Client(
-      path.join(references.codexExtension.installedPath, 'bin/macos-aarch64/codex'),
-      workspace,
-      env,
-      profile,
-    );
+    client = new Client(binary, workspace, env, profile);
     await client.initialize();
     const listing = await client.request('hooks/list', { cwds: [workspace] });
     const configured = JSON.parse(fs.readFileSync(installer.hooksFile));
     const labels = Object.values(configured.hooks).flatMap((groups) =>
       groups.flatMap((group) => group.hooks.map((hook) => hook.statusMessage)),
     );
-    assert.equal(listing.data[0].hooks.length, 9);
+    assert.equal(listing.data[0].hooks.length, labels.length + 2);
     assert.deepEqual(
       listing.data[0].hooks
         .filter((hook) => hook.statusMessage?.startsWith('Codex Activity'))
         .map((hook) => hook.statusMessage)
         .sort(),
       labels.sort(),
-      'Codex must expose all seven descriptive labels to its hook review UI',
+      'Codex must expose all activity labels to its hook review UI',
     );
     await client.request('config/batchWrite', {
       edits: [
@@ -179,45 +186,80 @@ async function main() {
     });
     await client.close();
     client = null;
-    fs.writeFileSync(
-      path.join(root, 'user/User/settings.json'),
-      JSON.stringify({
-        'telemetry.telemetryLevel': 'off',
-        'update.mode': 'none',
-        'extensions.autoUpdate': false,
-        'extensions.autoCheckUpdates': false,
-        'git.enabled': false,
-        'workbench.startupEditor': 'none',
-      }),
-    );
+    for (const profile of ['user', 'observer'])
+      fs.writeFileSync(
+        path.join(root, profile, 'User/settings.json'),
+        JSON.stringify({
+          'telemetry.telemetryLevel': 'off',
+          'update.mode': 'none',
+          'extensions.autoUpdate': false,
+          'extensions.autoCheckUpdates': false,
+          'git.enabled': false,
+          'workbench.startupEditor': 'none',
+        }),
+      );
     delete process.env.ELECTRON_RUN_AS_NODE;
-    const log = fs.createWriteStream(path.join(root, 'launch.log'));
-    try {
-      await runTests({
-        vscodeExecutablePath: '/usr/bin/sandbox-exec',
-        extensionDevelopmentPath: [project, references.codexExtension.installedPath],
-        extensionTestsPath: path.join(project, 'test/activity-vscode-smoke.js'),
-        extensionTestsEnv: env,
-        stdout: log,
-        stderr: log,
-        launchArgs: [
-          '-f',
-          profile,
-          '/Applications/Visual Studio Code.app/Contents/MacOS/Code',
-          workspace,
-          '--user-data-dir=' + path.join(root, 'user'),
-          '--extensions-dir=' + path.join(root, 'extensions'),
-          '--enable-proposed-api=openai.chatgpt',
-          '--disable-extensions',
-          '--disable-gpu',
-          '--disable-telemetry',
-          '--disable-crash-reporter',
-        ],
-      });
-    } finally {
-      log.end();
+    async function launch(role) {
+      const log = fs.createWriteStream(path.join(root, `launch-${role}.log`));
+      try {
+        return await runTests({
+          vscodeExecutablePath: '/usr/bin/sandbox-exec',
+          extensionDevelopmentPath: [project, extension],
+          extensionTestsPath: path.join(project, 'test/activity-vscode-smoke.js'),
+          extensionTestsEnv: { ...env, CODEX_ACTIVITY_TEST_ROLE: role },
+          stdout: log,
+          stderr: log,
+          launchArgs: [
+            '-f',
+            profile,
+            '/Applications/Visual Studio Code.app/Contents/MacOS/Code',
+            workspace,
+            '--user-data-dir=' + path.join(root, role),
+            '--extensions-dir=' + path.join(root, 'extensions'),
+            '--enable-proposed-api=openai.chatgpt',
+            '--disable-extensions',
+            '--disable-gpu',
+            '--disable-telemetry',
+            '--disable-crash-reporter',
+          ],
+        });
+      } finally {
+        log.end();
+      }
     }
-    console.log(fs.readFileSync(path.join(root, 'result.json'), 'utf8'));
+    const first = launch('user');
+    const firstCompletion = path.join(root, 'first-acknowledged');
+    const launchObserver = async () => {
+      while (!fs.existsSync(firstCompletion)) {
+        if (
+          await Promise.race([
+            first.then(() => true),
+            new Promise((resolve) => setTimeout(resolve, 100, false)),
+          ])
+        )
+          throw new Error('The first VS Code window exited before the observer could join.');
+      }
+      await launch('observer');
+    };
+    const results = await Promise.allSettled([first, launchObserver()]);
+    for (const role of ['user', 'observer']) {
+      const result = path.join(root, `result-${role}.json`);
+      if (fs.existsSync(result)) console.log(fs.readFileSync(result, 'utf8'));
+    }
+    if (results.some((result) => result.status === 'rejected'))
+      throw new AggregateError(
+        results.filter((result) => result.status === 'rejected').map((result) => result.reason),
+      );
+    client = new Client(binary, workspace, env, profile);
+    await client.initialize();
+    const after = await client.request('hooks/list', { cwds: [workspace] });
+    const hashes = (result) =>
+      Object.fromEntries(result.data[0].hooks.map(({ key, currentHash }) => [key, currentHash]));
+    assert.deepEqual(hashes(after), hashes(listing), 'Background recovery keeps all hook hashes');
+    assert.ok(after.data[0].hooks.every(({ trustStatus }) => trustStatus === 'trusted'));
+    console.log(
+      'Project and global hooks kept their existing Codex trust after background recovery.',
+    );
   } finally {
     await client?.close();
     server.closeAllConnections();

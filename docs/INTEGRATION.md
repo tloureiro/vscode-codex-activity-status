@@ -1,147 +1,144 @@
 # Project activity integration
 
-Version 0.4 uses opt-in project hooks and public VS Code UI/storage APIs. This is
-the explicitly authorized relaxation of the earlier configuration-free boundary.
-It is not an executable proxy, transport interceptor or private-state observer.
+Codex Activity 0.5.2 uses consented project hooks with public VS Code UI and
+workspace storage. The default remains the extension's colored status-bar
+strip. The optional panel opens on request.
 
-## Installation and ownership
+## Setup and maintenance
 
-The installer prepares a read-only plan, checks an independent Node.js 18+
-executable, and asks for per-project consent. Cancelling does not create project
-files. An existing `.codex/hooks.json` without our ownership manifest is refused.
-An edited installation is also refused rather than overwritten. Missing owned files can be restored when the ownership manifest remains intact. Files and
-directories used for installation must not be symlinks. Changes during review
-invalidate the plan.
+**Set Up Project** checks for an independent Node.js 18+ executable, previews
+the selected project's changes and asks for confirmation. It also enables
+local monitoring in VS Code workspace storage when the setting was off.
+Changing `codexActivity.enabled` clears that local override. A working installation
+resumes after extension reload or upgrade.
 
-Installed files:
+| Project file                              | Purpose                                                                   |
+| ----------------------------------------- | ------------------------------------------------------------------------- |
+| `.codex/hooks.json`                       | Eight async commands with a one-second timeout                            |
+| `.codex/codex-activity/observer.js`       | Standalone Node.js helper                                                 |
+| `.codex/codex-activity/installation.json` | Ownership, checksums, runtime and event directory                         |
+| `.codex/.gitignore`                       | Local ignore rules for the registration, helper directory and ignore file |
 
-| File                                         | Purpose                                                             |
-| -------------------------------------------- | ------------------------------------------------------------------- |
-| `.codex/hooks.json`                          | Seven async command registrations, timeout 1 second                 |
-| `.codex/codex-activity/observer.js`          | Standalone helper, copied from this extension                       |
-| `.codex/codex-activity/observer-config.json` | Canonical project and private event-storage path                    |
-| `.codex/codex-activity/installation.json`    | Ownership, checksums and selected runtime                           |
-| `.codex/.gitignore`                          | Rules ignoring itself, the hook file and installed helper directory |
+Use **Manage Project Hooks** to update, remove, open the hook file or clear
+activity from this workspace. A functioning 0.4 installation keeps working.
+Updating adds `PreModelRequest` without changing the other hook definitions
+when the Node path and project are the same. It folds the old
+`observer-config.json` into the installation record and removes the redundant
+file. Changed declarations, a moved project or a changed Node path require
+explicit project review. An existing unowned hook file, an edited owned hook or
+helper, and symlinked integration paths require manual review.
 
-The registration is published last. Files use atomic replacement; new helper,
-configuration and event files are private. Existing ignore text is preserved. The ignore file includes a rule for itself,
-so a fresh installation leaves no generated untracked files. Older owned
-installations missing that rule require an explicit project update. Unrelated
-`.codex/` files remain visible to Git.
+While monitoring is enabled, an installation with intact matching declarations,
+the same project and runtime paths, and the generated ignore rules at the end
+of its ignore file can recover a missing helper whose bundled bytes match the
+recorded checksum. A setup or update confirmation in 0.5.2 or later also
+authorizes replacing that owned helper with the copy from a newer release.
+Earlier installations get exact recovery when the bundled copy still matches
+their recorded checksum. Working older helpers continue to run.
 
-If monitoring was disabled, consenting to hook setup enables it using VS Code
-`workspaceState`, outside the project. This survives reload without writing
-`.vscode/settings.json` or a `.code-workspace` file. A subsequent change to
-`codexActivity.enabled` clears this local override and applies the setting.
-Removal unregisters unchanged hooks before deleting unchanged owned helper files,
-preserves unknown files and leaves ignore rules. No Git commands or metadata
-changes are required. Ignore rules cannot untrack pre-existing tracked files.
+Background maintenance writes just the owned helper and, if its checksum
+changes, the existing installation record. It uses the same lock as setup and
+removal and records an incomplete helper change in that record so it can resume.
+It pauses if the hook registration was removed, ownership is uncertain, a
+transaction from explicit setup is incomplete, or the runtime is unavailable.
+Disabled monitoring stops this window's maintenance and removes its receiver
+lease. An enabled window on the same project can continue observing. Project
+hooks can be retired through explicit removal.
 
-Each command includes a descriptive `statusMessage` beginning with “Codex Activity —”
-and identifying its event. Codex uses it as the hook review row label. Existing owned
-installations without these labels are marked for an explicit project update; startup
-does not rewrite them. In the VS Code Codex sidebar, review the updated definitions
-under Codex settings → Hooks and allow them before starting a new chat.
+A per-project macOS advisory lock serializes writes across extension hosts. The
+installer checks the reviewed file contents under that lock. It writes files
+atomically, publishes the hook registration last, and records both versions'
+checksums until the installation completes so a partial explicit update can be reviewed and retried. Removal unregisters the hooks before deleting helpers.
+It removes a pristine ignore file created by the extension when no unknown
+helper files remain. Existing ignore text and local edits are kept. Ignore
+rules cannot untrack existing files. No Git operations are needed.
 
-The installer does not write Codex's user configuration or grant trust. Project
-trust and exact hook-definition trust are reviewed separately in Codex. Its
-normal trust UI records `hooks.state` in its own user configuration. Helper content
-is not itself covered by a promise that declaration trust prevents future edits.
+Review new or changed definitions in **Codex settings → Hooks**, then start
+a new chat. Codex recognizes the entries by their descriptive labels. Codex
+manages project and hook trust separately and records it in its own user
+configuration. Trust applies to the declaration.
 
-## Event path
+**Clean Up Legacy Integration** is available with or without an open project.
+It previews recognized global notify blocks, old activity handlers, owned
+proxy overrides and helpers for explicit removal. Setup, startup and project
+updates do not inspect those targets. Global sound commands are not an
+ownership signature. Codex trust entries are kept. Removing an old handler can
+shift later hooks' positions, and Codex may request another review. Symlinked
+targets, malformed JSON and TOML edits involving multiline strings require
+manual review.
 
-`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`,
-`Stop` and `Interrupt` run asynchronously. Every command ends without exposing
-stdout/stderr or returning control decisions. Missing runtime/helper errors are
-neutral shell exits; Codex also bounds a hung command with a one-second timeout.
-The helper has a 700 ms stdin deadline and an 8 MiB input cap; larger inputs are
-dropped. It never approves, denies, rewrites or adds model context.
+## Events and state
 
-The extension creates a short-lived receiver lease in a mode-0700 per-user,
-per-project temporary directory. The helper publishes only if a valid receiver
-lease exists. A receiver renews its lease every four seconds, removes it on
-disable/dispose and expires after 15 seconds following a crash. The helper needs
-no acknowledgement, connection or VS Code executable. Another observing window
-can keep its own receiver active.
+The helper observes `SessionStart`, `UserPromptSubmit`, `PreModelRequest`,
+`PreToolUse`, `PermissionRequest`, `PostToolUse`, `Stop` and `Interrupt`. It runs
+asynchronously with a one-second timeout and publishes only bounded
+project, session, turn, tool and receipt metadata. It sends no stdout, stderr
+or decisions to Codex. The helper skips events explicitly marked as agent
+activity, background compaction or review-only tool calls. Older helpers may
+supply fewer fields.
 
-Event files contain only schema/id, event name, canonical cwd/project, session/turn
-IDs, tool name/use ID, transcript path and receipt time. Prompts, responses, tool
-arguments and approval reasons are discarded. The extension polls at 500 ms,
-processes bounded batches, retains events at most 30 minutes and prunes older
-records sooner under capacity pressure. The helper stops publishing if storage
-exceeds its cap. Such drops remain an observation gap, never a Codex dependency.
+The event directory is private and shared by receivers for a canonical project.
+Each window has a separate lease, renewed every four seconds and expiring after
+15 seconds. Hooks publish only when a live lease is present. Filesystem
+notifications wake the observer with a timer fallback. The receiver batches
+updates and tracks bounded event and transcript work. A new receiver skips
+earlier event files, and expired events, leases and abandoned temporary lease files are pruned while a receiver runs. A window opened
+mid-turn learns about that turn when it receives another signal. A completion
+timestamp before the receiver starts cannot make a late hook create an unread
+completion. Old inspections and acknowledged outcomes are discarded from
+workspace storage. Unread confirmed outcomes persist until acknowledged or
+cleared.
 
-## State and completion
+`PreModelRequest` supplies another positive activity signal, including a new
+model request after a Stop hook asks Codex to continue. It describes an attempt
+within a turn. `PostModelRequest` can report a failed or cancelled attempt even
+when the turn retries, so it isn't used as a terminal signal. `SessionEnd` runs
+synchronously and describes session shutdown, which can happen well after a
+turn or window switch. The observer uses the asynchronous hooks above.
 
-The reducer keeps at most 128 observed turns. Prompt/tool signals produce blue;
-approval/question signals produce amber. A matching tool result clears an
-attention candidate. Late tool-starts do not clear an existing approval signal;
-known resolved question IDs do not recreate attention. A stop/interrupt signal
-first produces an unconfirmed outcome, not a successful completion.
+An observed permission or question request is an attention candidate. Question
+boundaries pair by tool-use ID. Permission input lacks that ID, so a subsequent
+matching tool completion can clear the candidate when no other observed tool
+with that name remains. Attention expires independently of other activity.
+Neither hooks nor stored records establish definitive current approval or input
+state. Signals can be delayed, out of order or dropped.
 
-The bounded rollout reader reads only the hook-reported `.jsonl` path under the
-active Codex home's `sessions` or `archived_sessions`. It resolves containment,
-rejects final-file symlinks, checks ownership, reads at most 256 KiB per file per
-poll and retains only minimal terminal metadata. It does not write transcripts.
-Cached terminal metadata handles a hook arriving after the corresponding record.
+For each observed turn with a transcript path, the reader checks that the
+existing JSONL file is under the active Codex home's `sessions` or
+`archived_sessions`, belongs to the current user and has matching session
+metadata. It opens files read-only and incrementally reads a bounded tail.
+`task_complete` or `turn_complete` confirms success or failure, and
+`turn_aborted` confirms interruption or failure when it carries an error. A
+Stop hook only moves a turn to outcome checking. Unavailable, rewritten or
+oversized records can remain unconfirmed. Prompt and response text are never
+stored in the observer's history.
 
-`task_complete`/`turn_complete` confirms completion; an error flag produces Failed;
-`turn_aborted` produces Interrupted. Message/error text is not retained. Confirmed
-outcomes dominate late hook events. An unread outcome persists in workspace state
-and remains visible until acknowledged. Restored nonterminal state is unknown,
-and two minutes without recent signals makes a live candidate unknown. An open
-turn is not proof that Codex is processing.
+A canonical cwd identifies the project. A session ID identifies an observed
+conversation. They do not establish which VS Code window owns the chat.
+Multiple windows can show the same stream, and **Choose Project or
+Conversation** stores the chosen scope in VS Code workspace state. The indicator
+uses the newest unread outcome in the selected scope when there is no recent
+activity. An unconfirmed turn becomes unknown after two minutes of inactivity.
 
-Hook signals are not a definitive waiting-state API. A prompt may be rejected,
-another hook can resolve approval, questions can be nonblocking/invalid, and stop
-hooks can request continuation. Multiple hooks may finish out of order. The UI
-therefore says Attention requested and confirms outcomes independently. Project
-cwd does not establish exclusive VS Code window ownership.
+## Upstream check
 
-## Presentation and legacy configuration
+Reviewed against VS Code 1.150.0, official Codex extension 26.1209.21055 and
+bundled Codex 0.177.0-alpha.2.1. The VS Code extension's original source is
+closed. Its installed host bundle starts Codex over piped stdio and exposes no
+activity API through VS Code extension exports. The proposed VS Code chat API
+allows providers to manage their own sessions. It doesn't give companion
+extensions a subscription to existing Codex sessions. See
+[OpenAI's source availability](https://learn.chatgpt.com/docs/open-source),
+[the matching VS Code API source](https://github.com/microsoft/vscode/blob/c1c08d4bc39acf595a956a93846b9cd257d466af/src/vscode-dts/vscode.proposed.chatSessionsProvider.d.ts),
+and [the open upstream lifecycle API request](https://github.com/openai/codex/issues/38747).
 
-Version 0.4.1 renders a wide run of solid block characters through our own public
-`StatusBarItem.text` and `color` properties. It does not change the item's background,
-chrome colors or appearance settings. Width is configurable from 8 to 48 characters;
-it occupies status-bar width, not editor height. Clicking an unread outcome
-acknowledges it; activity and attention signals link to Codex. A separate accessible
-label avoids reading a run of blocks with a screen reader. Other states stay compact.
-
-An optional bottom-panel webview owns its colors and symbols. It has a nonce
-CSP, no network access, escaped labels and an allowlist of messages to its own
-controller. It does not mutate themes, title bars, other extensions or private
-runtime collections. It starts hidden, setup never opens it, and events do not
-force it into view. The strip continues working with the panel closed. Users
-control panel location/height and whether its tab remains selected.
-
-Startup performs no migration. **Codex Activity: Repair or Set Up** runs the
-shared `src/repair.js` flow: inspect project ownership and legacy targets, prepare
-read-only plans, then ask for one explicit confirmation. Repair installs/updates
-the selected project's hooks and cleans recognized old proxy/hook/notify entries
-and helper files. It never installs the old notify integration. The same dialog
-offers project removal, hook-file review and legacy-only cleanup. Without a local
-project, legacy-only cleanup remains available. Old command IDs forward to this
-flow but are absent from the command palette.
-
-Plans are rechecked after confirmation. A changed hook, helper, manifest, ignore
-file, legacy configuration or executable setting aborts the corresponding repair.
-Malformed legacy JSON and symlinked cleanup files are refused before writes.
-Edited/unowned project files require manual review; they do not prevent choosing
-legacy-only cleanup. Cleanup and installation span separate files and VS Code
-storage; they are not a cross-file transaction. If a later operation fails, its
-error is surfaced and running repair again reinspects the remaining state.
-
-Global sound hooks (including Stop/Sosumi and PermissionRequest/Ping) and their
-trust records are preserved by repair and legacy cleanup. Sound commands are not
-evidence of extension ownership. Codex loads user and project hooks together;
-project activity hooks do not replace user sound hooks. Version 0.4.4 incorrectly
-recognized the bare Sosumi command as legacy; if already removed, restore that
-global Stop hook, review its trust in Codex settings → Hooks and start a new chat.
-
-Unrelated user configuration is preserved. Existing 0.3 notifier configuration
-changes only after explicit repair/cleanup consent. Codex trust is never granted
-or removed by this flow. Deprecated completion-only settings and the unused color
-contribution have been removed; they had no effect on the activity runtime.
-
-Sources: [official hooks](https://learn.chatgpt.com/docs/hooks), matching snapshots
-in [SOURCES.md](SOURCES.md), and [live feasibility](HOOK-FEASIBILITY.md).
+App-server has authoritative `thread/status/changed` and `turn/completed`
+notifications on its clients' connection. Starting another server would not
+observe the IDE session, and resuming a thread participates in that session's
+subscription lifecycle. The supported command hooks plus read-only terminal
+confirmation fit the independent observer design. See
+[app-server documentation](https://learn.chatgpt.com/docs/app-server),
+[hook documentation](https://learn.chatgpt.com/docs/hooks),
+[model request hook implementation](https://github.com/openai/codex/blob/39d015fba8c5c9c732be87450a28062a3d51ca1f/codex-rs/hooks/src/events/model_request.rs),
+and [rollout persistence policy](https://github.com/openai/codex/blob/39d015fba8c5c9c732be87450a28062a3d51ca1f/codex-rs/rollout/src/policy.rs).
+See [VALIDATION.md](VALIDATION.md) for the disposable-window tests.

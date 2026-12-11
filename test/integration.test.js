@@ -5,11 +5,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
-  Integration,
+  LegacyCleanup,
   removeOwnedNotify,
   removeLegacyJsonHooks,
   removeLegacyTomlHooks,
-} = require('../src/integration');
+} = require('../src/legacy-cleanup');
 
 const legacyCommand = '/tmp/codex-activity-helper';
 const completionSound = '/usr/bin/afplay /System/Library/Sounds/Sosumi.aiff';
@@ -43,7 +43,7 @@ function fixture(t) {
     },
   };
   return {
-    integration: new Integration(vscode, context, { codexHome: home }),
+    integration: new LegacyCleanup(vscode, context, { codexHome: home }),
     context,
     values,
     home,
@@ -81,7 +81,7 @@ test('sound hooks alone never trigger cleanup and both formats remain byte-for-b
   fs.writeFileSync(integration.config, toml);
   fs.writeFileSync(integration.hooksJson, json);
   assert.equal(integration.plan().needed, false);
-  assert.deepEqual(integration.legacy().hooks, []);
+  assert.deepEqual(integration.plan().hooks, []);
   await integration.remove();
   assert.equal(fs.readFileSync(integration.config, 'utf8'), toml);
   assert.equal(fs.readFileSync(integration.hooksJson, 'utf8'), json);
@@ -118,11 +118,12 @@ test('both generations of owned notify blocks are removed without touching custo
   }
 });
 
-test('legacy TOML cleanup removes the owned activity handler and state but preserves other hooks', () => {
+test('legacy TOML cleanup removes the owned activity handler and keeps trust records and other hooks', () => {
   const input = `model = "gpt-5"\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "${legacyCommand}"\n\n[hooks.state]\n[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "hash"\n\n[[hooks.Start]]\n[[hooks.Start.hooks]]\ntype = "command"\ncommand = "my-custom-hook"\n`;
   const result = removeLegacyTomlHooks(input);
   assert.deepEqual(result.removed, [legacyCommand]);
-  assert.doesNotMatch(result.text, /codex-activity-helper|hooks\.state/);
+  assert.doesNotMatch(result.text, /codex-activity-helper/);
+  assert.match(result.text, /hooks\.state/);
   assert.match(result.text, /my-custom-hook/);
 });
 
@@ -204,7 +205,7 @@ test('legacy cleanup leaves a user replacement executable untouched', async (t) 
     had: true,
     previous: '/my/previous/codex',
   });
-  const removed = await f.integration.cleanupLegacy();
+  const removed = await f.integration.remove();
   assert.equal(removed.proxy, false);
   assert.equal(f.values.get('cliExecutable'), '/my/current/codex');
   assert.equal(fs.existsSync(oldProxy), false);
@@ -233,4 +234,20 @@ test('a legacy-looking command outside a hook table is preserved', () => {
   const result = removeLegacyTomlHooks(input);
   assert.match(result.text, /command = "codex-activity-helper"/);
   assert.equal(result.text.includes(legacyCommand), false);
+});
+
+test('legacy cleanup preserves personal activity commands and unrelated empty hook groups', () => {
+  const personal = '/usr/bin/echo codex activity started';
+  const input = {
+    hooks: {
+      Stop: [{ hooks: [{ command: legacyCommand }, { command: personal }] }],
+      PermissionRequest: [{ hooks: [] }],
+    },
+  };
+  const cleaned = removeLegacyJsonHooks(JSON.stringify(input));
+  assert.deepEqual(cleaned.removed, [legacyCommand]);
+  assert.deepEqual(JSON.parse(cleaned.text).hooks, {
+    Stop: [{ hooks: [{ command: personal }] }],
+    PermissionRequest: [{ hooks: [] }],
+  });
 });

@@ -8,6 +8,34 @@ const { spawnSync } = require('node:child_process');
 
 const scripts = path.resolve(__dirname, '../scripts');
 
+test('the extension package selects runtime files and excludes unrelated local files', (t) => {
+  const root = path.resolve(__dirname, '..');
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'activity-package-'));
+  t.after(() => fs.rmSync(checkout, { recursive: true, force: true }));
+  for (const name of ['package.json', 'README.md', 'LICENSE', 'src', 'media'])
+    fs.cpSync(path.join(root, name), path.join(checkout, name), { recursive: true });
+  fs.mkdirSync(path.join(checkout, '.codex'));
+  fs.writeFileSync(path.join(checkout, '.codex/fixture.json'), '{}\n');
+  fs.writeFileSync(path.join(checkout, 'local-notes.txt'), 'Disposable fixture\n');
+  const vsce = require.resolve('@vscode/vsce/vsce');
+  const listing = spawnSync(process.execPath, [vsce, 'ls', '--no-dependencies'], {
+    cwd: checkout,
+    encoding: 'utf8',
+  });
+  assert.equal(listing.status, 0, listing.stderr);
+  const files = listing.stdout.trim().split(/\r?\n/).sort();
+  assert.deepEqual(
+    files,
+    [
+      'LICENSE',
+      'media/activity.svg',
+      'package.json',
+      'README.md',
+      ...fs.readdirSync(path.join(root, 'src')).map((name) => 'src/' + name),
+    ].sort(),
+  );
+});
+
 test('CI scans a fresh checkout without a Git wrapper and still rejects private files', (t) => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'public-files-'));
   t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));

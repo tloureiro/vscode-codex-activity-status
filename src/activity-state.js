@@ -1,7 +1,13 @@
 'use strict';
 const STALE_MS = 2 * 60 * 1000;
 const MAX_TURNS = 128;
+const MAX_TOOLS = 256;
+const TERMINAL_PHASES = new Set(['finished', 'failed', 'interrupted']);
 const keyOf = (sessionId, turnId) => sessionId + '\0' + turnId;
+const remember = (map, id, value) => {
+  map.set(id, value);
+  if (map.size > MAX_TOOLS) map.delete(map.keys().next().value);
+};
 
 class ActivityState {
   constructor(saved = []) {
@@ -9,17 +15,14 @@ class ActivityState {
     this.connected = false;
     for (const turn of (Array.isArray(saved) ? saved : []).slice(-MAX_TURNS)) {
       if (
-        !turn ||
-        typeof turn.sessionId !== 'string' ||
-        typeof turn.turnId !== 'string' ||
-        !Number.isFinite(turn.at)
+        turn?.terminal === true &&
+        turn.unread === true &&
+        typeof turn.sessionId === 'string' &&
+        typeof turn.turnId === 'string' &&
+        Number.isFinite(turn.at) &&
+        TERMINAL_PHASES.has(turn.phase)
       )
-        continue;
-      this.turns.set(keyOf(turn.sessionId, turn.turnId), {
-        ...turn,
-        phase: turn.terminal ? turn.phase : 'unknown',
-        tools: new Set(),
-      });
+        this.turns.set(keyOf(turn.sessionId, turn.turnId), turn);
     }
   }
   accept(event) {
@@ -32,58 +35,91 @@ class ActivityState {
         sessionId: event.sessionId,
         turnId: event.turnId,
         at: event.at,
-        phase: 'unknown',
-        terminal: false,
-        unread: false,
-        tools: new Set(),
+        phase: 'working',
+        toolStarts: new Map(),
+        toolEnds: new Set(),
+        questions: new Map(),
+        permissions: new Map(),
       };
       this.turns.set(key, turn);
+      if (this.turns.size > MAX_TURNS) {
+        const entries = [...this.turns];
+        const evict =
+          entries.find(([, value]) => value.terminal && !value.unread) ||
+          entries.find(([, value]) => !value.unread) ||
+          entries[0];
+        this.turns.delete(evict[0]);
+      }
     }
-    // A persisted terminal record always wins over delayed async hook processes.
     if (turn.terminal) return;
-    if (event.event === 'PostToolUse' && event.toolUseId) {
-      turn.tools.add(event.toolUseId);
-      if (turn.tools.size > 256) turn.tools.delete(turn.tools.values().next().value);
-    }
-    if (event.at < turn.at) return;
-    turn.at = event.at;
-    if (event.event === 'Interrupt') turn.phase = 'stopping';
-    else if (event.event === 'Stop') turn.phase = 'checking';
-    else if (event.event === 'PermissionRequest') {
-      turn.phase = 'attention';
-      turn.pendingTool = event.toolName;
+    const { at, toolName, toolUseId } = event;
+    if (event.event === 'PostToolUse') {
+      if (toolUseId) {
+        turn.toolEnds.add(toolUseId);
+        if (turn.toolEnds.size > MAX_TOOLS)
+          turn.toolEnds.delete(turn.toolEnds.values().next().value);
+        turn.toolStarts.delete(toolUseId);
+        turn.questions.delete(toolUseId);
+      }
+      if (
+        toolName &&
+        at >= (turn.permissions.get(toolName) ?? Infinity) &&
+        ![...turn.toolStarts.values()].includes(toolName)
+      )
+        turn.permissions.delete(toolName);
     } else if (
+      turn.phase === 'working' &&
       event.event === 'PreToolUse' &&
-      event.toolName === 'request_user_input' &&
-      !turn.tools.has(event.toolUseId)
+      toolUseId &&
+      !turn.toolEnds.has(toolUseId)
     ) {
-      turn.phase = 'attention';
-      turn.pendingTool = event.toolName;
-    } else if (event.event === 'PostToolUse') {
-      if (event.toolName === turn.pendingTool) turn.pendingTool = null;
-      turn.phase = turn.pendingTool ? 'attention' : 'working';
-    } else if (event.event === 'PreToolUse')
-      turn.phase = turn.pendingTool ? 'attention' : 'working';
-    else if (event.event === 'UserPromptSubmit' && turn.phase === 'unknown') turn.phase = 'working';
-    while (this.turns.size > MAX_TURNS) this.turns.delete(this.turns.keys().next().value);
+      remember(turn.toolStarts, toolUseId, toolName);
+      if (toolName === 'request_user_input') remember(turn.questions, toolUseId, at);
+    } else if (turn.phase === 'working' && event.event === 'PermissionRequest' && toolName) {
+      remember(turn.permissions, toolName, Math.max(at, turn.permissions.get(toolName) || 0));
+    }
+    if (at < turn.at) return;
+    turn.at = at;
+    if (event.event === 'Interrupt' || (event.event === 'Stop' && turn.phase !== 'stopping')) {
+      turn.phase = event.event === 'Interrupt' ? 'stopping' : 'checking';
+      turn.questions.clear();
+      turn.permissions.clear();
+    } else if (event.event === 'PreModelRequest' && turn.phase === 'checking') {
+      turn.phase = 'working';
+    }
   }
-  terminal(sessionId, payload, at) {
+  terminal(sessionId, payload, at, unread = true) {
     const turnId = payload.turn_id || payload.root_turn_id;
-    const turn = this.turns.get(keyOf(sessionId, turnId));
+    const key = keyOf(sessionId, turnId);
+    const turn = this.turns.get(key);
     if (!turn || turn.terminal) return false;
-    turn.terminal = true;
-    turn.at = Number.isFinite(at) ? Math.max(turn.at, at) : turn.at;
-    turn.phase = payload.failed
-      ? 'failed'
-      : payload.type === 'turn_aborted'
-        ? 'interrupted'
-        : 'finished';
-    turn.unread = true;
+    this.turns.set(key, {
+      sessionId,
+      turnId,
+      terminal: true,
+      at: Number.isFinite(at) ? at : turn.at,
+      phase: payload.failed
+        ? 'failed'
+        : payload.type === 'turn_aborted'
+          ? 'interrupted'
+          : 'finished',
+      unread,
+    });
     return true;
   }
+  resetLive() {
+    this.connected = false;
+    for (const [key, turn] of this.turns) if (!turn.terminal) this.turns.delete(key);
+  }
   acknowledge(sessionId = null) {
-    for (const turn of this.turns.values())
-      if (!sessionId || turn.sessionId === sessionId) turn.unread = false;
+    let changed = false;
+    for (const turn of this.turns.values()) {
+      if (turn.unread && (!sessionId || turn.sessionId === sessionId)) {
+        turn.unread = false;
+        changed = true;
+      }
+    }
+    return changed;
   }
   summary(now = Date.now(), sessionId = null) {
     const turns = [...this.turns.values()].filter(
@@ -91,22 +127,18 @@ class ActivityState {
     );
     const live = turns.filter((turn) => !turn.terminal);
     const fresh = live.filter((turn) => now - turn.at < STALE_MS);
-    const unread = turns.filter((turn) => turn.unread);
-    const phase = fresh.some((turn) => turn.phase === 'attention')
+    const working = fresh.filter((turn) => turn.phase === 'working');
+    const attention = working.some((turn) =>
+      [...turn.permissions.values(), ...turn.questions.values()].some((at) => now - at < STALE_MS),
+    );
+    const unread = turns.filter((turn) => turn.unread).sort((a, b) => b.at - a.at);
+    const phase = attention
       ? 'attention'
-      : fresh.some((turn) => turn.phase === 'working')
+      : working.length
         ? 'working'
-        : fresh.some((turn) => turn.phase === 'checking' || turn.phase === 'stopping')
+        : fresh.length
           ? 'checking'
-          : unread.some((turn) => turn.phase === 'failed')
-            ? 'failed'
-            : unread.some((turn) => turn.phase === 'finished')
-              ? 'finished'
-              : unread.length
-                ? 'interrupted'
-                : live.length
-                  ? 'unknown'
-                  : 'idle';
+          : unread[0]?.phase || (live.length ? 'unknown' : 'idle');
     return {
       state: phase,
       unread: unread.length,
@@ -115,10 +147,11 @@ class ActivityState {
     };
   }
   sessions() {
-    return [...new Set([...this.turns.values()].map((turn) => turn.sessionId))];
+    const recent = [...this.turns.values()].sort((a, b) => b.at - a.at);
+    return [...new Set(recent.map((turn) => turn.sessionId))];
   }
   serialize() {
-    return [...this.turns.values()].map(({ tools: _tools, ...turn }) => turn);
+    return [...this.turns.values()].filter((turn) => turn.unread);
   }
 }
-module.exports = { ActivityState, STALE_MS, MAX_TURNS };
+module.exports = { ActivityState, STALE_MS };

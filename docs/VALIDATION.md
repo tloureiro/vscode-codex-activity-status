@@ -55,20 +55,34 @@ Remove the override when the upstream dependency accepts a patched version.
 After changing this override, run `npm audit`, `npm run validate` and
 `npm run package`; packaging checks do not exercise authenticated publishing.
 
-The real VS Code test requires the local installed-reference manifest. It installs
+Version 0.5.1 updates ESLint and its development dependencies. The npm audit
+still reports the moderate `minimatch` finding through `@vscode/vsce`. Build
+dependencies are outside the VSIX, and the package file selection is covered
+by a test.
+
+The real VS Code test discovers the installed official Codex extension directly. It installs
 the production helper only in a disposable project and trusts only those exact
 definitions via a public RPC in an empty disposable Codex home. Both its runtime
 and IDE phases are sandboxed against personal Codex-home reads, home/application
 writes and non-localhost outbound network. It uses a deterministic local Responses
 fixture and no personal credentials or real model requests.
 
-The live test keeps the detail panel closed and exercises the actual status-bar
-item's text/color through blue activity, purple
-confirmed completion, distinct failure, helper absence/recovery and an amber
-approval candidate. It then opens the optional detail view on explicit request.
-It does not answer the final synthetic approval; disposing
-the test profile ends that pending turn. Artifacts include the result and launch
-log in the reported disposable directory.
+The product fixture runs two real VS Code windows in separate disposable
+profiles on the same project. An earlier consented helper is upgraded at startup.
+The second window opens after the first
+acknowledges a completed turn. It verifies that the earlier completion is not
+replayed, then observes a new turn in both windows and acknowledges the outcome
+in one workspace without changing the other. The first window also checks the
+model request hook, distinct failed outcome, global Stop and PermissionRequest
+handlers, concurrent exact helper recovery, paused maintenance while disabled,
+recovery on re-enable, unchanged Codex hook trust, and the optional panel.
+The final synthetic approval stays unanswered; disposing the profile ends that
+turn. Results and launch logs are kept in the reported disposable directory.
+Native consent dialogs are exercised by the setup controller tests.
+
+The separate `npm run research:hooks` fixture verifies a blocking question and
+an interrupted turn through the bundled runtime's public app-server protocol,
+as well as missing and hung observer isolation in the actual IDE.
 
 Mission Control recognition at the user's preferred window count/thumbnail size
 still needs a manual check: the strip has the existing bar's fixed height and can

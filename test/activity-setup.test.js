@@ -96,27 +96,6 @@ for (const initiallyEnabled of [true, false]) {
     const sandbox = {
       require: (name) => {
         if (name === 'vscode') return vscode;
-        if (name === './repair') {
-          const { Integration } = localRequire('./integration');
-          const repairFile = path.join(extensionPath, 'src/repair.js');
-          const repairSandbox = {
-            module: { exports: {} },
-            require: (id) =>
-              id === './integration'
-                ? {
-                    Integration: class extends Integration {
-                      constructor(v, c) {
-                        super(v, c, { codexHome: path.join(root, 'codex-home') });
-                      }
-                    },
-                  }
-                : localRequire(id),
-          };
-          vm.runInNewContext(fs.readFileSync(repairFile, 'utf8'), repairSandbox, {
-            filename: repairFile,
-          });
-          return repairSandbox.module.exports;
-        }
         return localRequire(name);
       },
       module: { exports: {} },
@@ -135,16 +114,19 @@ for (const initiallyEnabled of [true, false]) {
       fs.rmSync(root, { recursive: true, force: true });
     });
     assert.equal(api.setupStatus().code, 'setup');
-    await commands.get('codexActivity.repair')();
+    assert.equal(api.beacon().command, 'codexActivity.setup');
+    await commands.get('codexActivity.setup')();
     assert.equal(prompts.length, 1);
     assert.equal(prompts[0][1].modal, true);
     assert.equal(fs.existsSync(path.join(root, '.codex')), false);
     assert.equal(fs.existsSync(path.join(root, '.vscode')), false);
     assert.equal(memory.has('activityEnabled'), false);
-    choice = 'Repair and Set Up';
-    await commands.get('codexActivity.repair')();
+    choice = 'Set Up Project';
+    await commands.get('codexActivity.setup')();
     assert.deepEqual(errors, []);
     assert.equal(api.setupStatus().code, 'installed');
+    assert.equal(api.setupStatus().manifest.maintainHelper, true);
+    assert.equal(memory.get('activityEnabled'), initiallyEnabled ? undefined : true);
     assert.equal(fs.readFileSync(userConfig, 'utf8'), soundConfig);
     runtime = api.setupStatus().manifest.root;
     assert.equal(fs.existsSync(path.join(root, '.codex/hooks.json')), true);
@@ -152,9 +134,14 @@ for (const initiallyEnabled of [true, false]) {
     assert.equal(executed.includes('codexActivity.panel.focus'), false);
     assert.notEqual(api.presentation().title, 'Monitoring off');
     assert.equal(configuredEnabled, initiallyEnabled, 'Setup never changes configuration');
+    const helper = path.join(root, '.codex/codex-activity/observer.js');
+    const helperBytes = fs.readFileSync(helper);
     await sandbox.module.exports.deactivate();
+    fs.unlinkSync(helper);
     api = await sandbox.module.exports.activate(context);
     assert.notEqual(api.presentation().title, 'Monitoring off', 'Local enablement survives reload');
+    assert.deepEqual(fs.readFileSync(helper), helperBytes);
+    assert.equal(prompts.length, 2, 'Reload and helper recovery never show a consent dialog');
     assert.equal(fs.existsSync(path.join(root, '.vscode')), false);
     configuredEnabled = false;
     await configurationChanged({
@@ -167,9 +154,18 @@ for (const initiallyEnabled of [true, false]) {
       'A later explicit setting takes effect',
     );
     assert.equal(memory.get('activityEnabled'), undefined);
+    fs.unlinkSync(helper);
+    await configurationChanged({ affectsConfiguration: (section) => section === 'codexActivity' });
+    assert.equal(fs.existsSync(helper), false);
+    configuredEnabled = true;
+    await configurationChanged({ affectsConfiguration: (section) => section === 'codexActivity' });
+    assert.deepEqual(fs.readFileSync(helper), helperBytes);
     choice = 'Remove Project Hooks';
-    await commands.get('codexActivity.repair')();
+    await commands.get('codexActivity.removeProjectHooks')();
     assert.equal(fs.existsSync(path.join(root, '.codex/hooks.json')), false);
+    await configurationChanged({ affectsConfiguration: (section) => section === 'codexActivity' });
+    assert.equal(api.setupStatus().code, 'setup');
+    assert.equal(fs.existsSync(helper), false);
     assert.equal(fs.readFileSync(userConfig, 'utf8'), soundConfig);
     assert.deepEqual(errors, []);
   });

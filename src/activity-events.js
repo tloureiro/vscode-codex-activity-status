@@ -7,241 +7,301 @@ const crypto = require('node:crypto');
 const { privateDirectory, EVENTS } = require('./activity-helper');
 const { atomic } = require('./project-hooks');
 
-const RETAIN_MS = 30 * 60 * 1000;
+const RETAIN_MS = 5 * 60 * 1000;
+const OUTCOME_WAIT_MS = 30 * 60 * 1000;
 const BATCH = 128;
+const CHUNK = 256 * 1024;
+const MAX_LINE = 2 * CHUNK;
+const EVENT_NAME = /^event-([0-9]+)-[a-f0-9-]+\.json$/;
+const RECEIVER_NAME = /^receiver-[a-f0-9-]+\.json$/;
+const RECEIVER_TEMP = /^receiver-[a-f0-9-]+\.json\.[a-f0-9-]+\.tmp$/;
+const READ_ONLY = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+const contained = (root, target) => target.startsWith(root + path.sep);
+const identifier = (value) =>
+  typeof value === 'string' && value.length > 0 && value.length <= 512 && !value.includes('\0');
+
 class ActivityEvents {
   constructor(manifest, onEvent, onTerminal, options = {}) {
     this.root = manifest.root;
     this.project = manifest.project;
     this.onEvent = onEvent;
     this.onTerminal = onTerminal;
+    this.onBatch = options.onBatch || (() => {});
     this.onError = options.onError || (() => {});
-    this.codexHome = path.resolve(
+    const home = path.resolve(
       options.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
     );
+    this.folders = ['sessions', 'archived_sessions'].map((folder) => path.join(home, folder));
+    this.home = home;
     this.receiver = path.join(this.root, 'receiver-' + crypto.randomUUID() + '.json');
     this.seen = new Map();
     this.transcripts = new Map();
-    this.terminals = new Map();
+    this.startedAt = Date.now();
     this.closed = false;
   }
   start() {
-    if (!privateDirectory(this.root)) throw new Error('Unsafe activity receiver directory.');
     this.lease();
-    this.poll = setInterval(() => this.scan(), 500);
-    this.poll.unref();
+    this.running = true;
+    try {
+      this.watcher = fs.watch(this.root, { persistent: false }, (_type, name) => {
+        if (!name || EVENT_NAME.test(name)) this.wake();
+      });
+      this.watcher.on('error', () => this.watcher.close());
+    } catch {
+      // The fallback timer also handles unsupported or dropped watch events.
+    }
     this.scan();
     return this;
   }
+  wake() {
+    if (this.closed || this.changed) return;
+    this.changed = true;
+    if (!this.scanning) this.schedule(20);
+  }
+  schedule(delay) {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.scan(), delay);
+    this.timer.unref();
+  }
   lease() {
-    if (this.closed || Date.now() - (this.lastLease || 0) < 4000) return;
+    const now = Date.now();
+    if (this.closed || now - (this.lastLease || 0) < 4000) return;
     if (!privateDirectory(this.root)) throw new Error('Activity storage is no longer private.');
-    atomic(this.receiver, JSON.stringify({ project: this.project, expiresAt: Date.now() + 15000 }));
-    this.lastLease = Date.now();
+    atomic(this.receiver, JSON.stringify({ project: this.project, expiresAt: now + 15000 }));
+    this.lastLease = now;
   }
   async scan() {
     if (this.closed || this.scanning) return;
     this.scanning = true;
+    this.changed = false;
+    let pending = false;
     try {
       this.lease();
       const now = Date.now();
       const names = await fsp.readdir(this.root);
-      const incoming = [];
-      let processed = 0;
-      for (const name of names.sort()) {
+      const candidates = names
+        .map((name) => ({ name, at: Number(EVENT_NAME.exec(name)?.[1]) }))
+        .filter(
+          ({ name, at }) => at >= this.startedAt && at >= now - RETAIN_MS && !this.seen.has(name),
+        )
+        .sort((a, b) => a.at - b.at);
+      for (const { name, at } of candidates.slice(0, BATCH)) {
         if (this.closed) return;
-        if (!/^event-[0-9]+-[a-f0-9-]+\.json$/.test(name) || this.seen.has(name)) continue;
-        if (++processed > BATCH) break;
-        const file = path.join(this.root, name);
-        this.seen.set(name, now);
-        try {
-          const stat = await fsp.lstat(file);
-          if (
-            !stat.isFile() ||
-            stat.uid !== process.getuid() ||
-            stat.mode & 0o077 ||
-            stat.size > 16384
-          )
-            continue;
-          if (now - stat.mtimeMs > RETAIN_MS) {
-            await fsp.unlink(file);
-            continue;
-          }
-          const event = JSON.parse(await fsp.readFile(file, 'utf8'));
-          const relative =
-            typeof event.cwd === 'string' ? path.relative(this.project, event.cwd) : '..';
-          if (
-            event.schema !== 1 ||
-            event.project !== this.project ||
-            !EVENTS.has(event.event) ||
-            typeof event.sessionId !== 'string' ||
-            !Number.isFinite(event.at) ||
-            event.at > now + 5000 ||
-            now - event.at > RETAIN_MS ||
-            (event.turnId !== null && typeof event.turnId !== 'string') ||
-            relative === '..' ||
-            relative.startsWith('..' + path.sep) ||
-            path.isAbsolute(relative)
-          )
-            continue;
-          incoming.push(event);
-        } catch {
-          /* Ignore one malformed or concurrently removed record. */
+        this.seen.set(name, at);
+        const event = await this.readEvent(name, at, now);
+        if (this.closed) return;
+        if (event) {
+          this.onEvent(event);
+          this.trackTranscript(event);
         }
       }
-      for (const event of incoming.sort((a, b) => a.at - b.at)) {
+      // Use bounded, round-robin cursor work when several chats have outstanding turns.
+      let reads = 0;
+      for (const [file, cursor] of [...this.transcripts]) {
         if (this.closed) return;
-        this.onEvent(event);
-        if (typeof event.transcriptPath === 'string') {
-          const file = path.resolve(event.transcriptPath);
-          const allowed = ['sessions', 'archived_sessions'].some((folder) => {
-            const relative = path.relative(path.join(this.codexHome, folder), file);
-            return (
-              relative &&
-              relative !== '..' &&
-              !relative.startsWith('..' + path.sep) &&
-              !path.isAbsolute(relative)
+        for (const [id, at] of cursor.pending)
+          if (now - at >= OUTCOME_WAIT_MS) cursor.pending.delete(id);
+        if (!cursor.pending.size && now - cursor.lastEvent >= RETAIN_MS)
+          this.transcripts.delete(file);
+        if (!cursor.pending.size) continue;
+        pending = true;
+        if (reads++ >= 4) continue;
+        this.transcripts.delete(file);
+        this.transcripts.set(file, cursor);
+        await this.readTranscript(file, cursor);
+        for (const [turnId, terminal] of cursor.terminals) {
+          if (this.closed) return;
+          if (cursor.pending.delete(turnId))
+            this.onTerminal(
+              cursor.sessionId,
+              terminal.payload,
+              terminal.at,
+              terminal.at >= this.startedAt,
             );
-          });
-          if (allowed && file.endsWith('.jsonl')) {
-            if (!this.transcripts.has(file)) {
-              if (this.transcripts.size >= 64)
-                this.transcripts.delete(this.transcripts.keys().next().value);
-              this.transcripts.set(file, {
-                sessionId: event.sessionId,
-                offset: null,
-                remainder: '',
-                pending: new Set(),
-              });
-            }
-            const cursor = this.transcripts.get(file);
-            if (event.turnId) cursor.pending.add(event.turnId);
-            if (cursor.pending.size > 128)
-              cursor.pending.delete(cursor.pending.values().next().value);
-          }
+        }
+        if (!cursor.pending.size && cursor.remainder?.length) {
+          cursor.offset -= cursor.remainder.length;
+          cursor.remainder = Buffer.alloc(0);
         }
       }
-      for (const [file, cursor] of this.transcripts) {
-        if (this.closed) return;
-        for (const turnId of cursor.pending)
-          if (this.terminals.has(cursor.sessionId + '\0' + turnId)) cursor.pending.delete(turnId);
-        // Completed conversations require no recurring transcript I/O.
-        if (cursor.pending.size) await this.readTranscript(file, cursor);
-      }
-      for (const terminal of this.terminals.values()) {
-        if (this.closed) return;
-        this.onTerminal(terminal.sessionId, terminal.payload, terminal.at);
-      }
+      if (!this.closed) this.onBatch();
+      if (candidates.length > BATCH) this.changed = true;
+      for (const [name, at] of this.seen) if (at < now - RETAIN_MS) this.seen.delete(name);
       while (this.seen.size > 4096) this.seen.delete(this.seen.keys().next().value);
-      // Cleanup is receiver-owned. The helper never needs to wait for maintenance.
-      if (now - (this.lastCleanup || 0) > (names.length > 768 ? 5000 : 60000)) {
+      if (now - (this.lastCleanup || 0) > (names.length > 768 ? 3000 : 30000)) {
         this.lastCleanup = now;
-        let removed = 0;
-        for (const name of names) {
-          if (removed >= BATCH) break;
-          if (
-            !/^(event-[0-9]+-[a-f0-9-]+\.json(?:\.tmp)?|receiver-[a-f0-9-]+\.json)$/.test(name) ||
-            path.join(this.root, name) === this.receiver
-          )
-            continue;
-          try {
-            const file = path.join(this.root, name);
-            const stat = await fsp.lstat(file);
-            if (
-              stat.isFile() &&
-              stat.uid === process.getuid() &&
-              now - stat.mtimeMs > (names.length > 768 ? 30000 : RETAIN_MS)
-            ) {
-              await fsp.unlink(file);
-              removed++;
-            }
-          } catch {
-            /* Another receiver may clean concurrently. */
-          }
-        }
-        for (const [name, at] of this.seen) if (now - at > RETAIN_MS) this.seen.delete(name);
+        await this.prune(names, now);
       }
     } catch (error) {
-      this.dispose();
-      this.onError(error);
+      if (!this.closed) {
+        this.dispose();
+        this.onError(error);
+      }
     } finally {
       this.scanning = false;
+      if (!this.closed && this.running) this.schedule(this.changed ? 20 : pending ? 400 : 1000);
     }
+  }
+  async readEvent(name, at, now) {
+    if (at > now + 5000) return;
+    let handle;
+    try {
+      handle = await fsp.open(path.join(this.root, name), READ_ONLY);
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > 16384)
+        return;
+      const bytes = Buffer.alloc(stat.size);
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+      const event = JSON.parse(bytes.subarray(0, bytesRead).toString('utf8'));
+      if (
+        event.schema === 1 &&
+        event.project === this.project &&
+        event.at === at &&
+        EVENTS.has(event.event) &&
+        identifier(event.sessionId) &&
+        (event.turnId === null || identifier(event.turnId)) &&
+        typeof event.cwd === 'string' &&
+        (event.cwd === this.project || contained(this.project, path.resolve(event.cwd)))
+      )
+        return event;
+    } catch {
+      // A malformed or concurrently removed record does not invalidate the stream.
+    } finally {
+      await handle?.close();
+    }
+  }
+  trackTranscript(event) {
+    if (typeof event.transcriptPath !== 'string' || !path.isAbsolute(event.transcriptPath)) return;
+    const file = path.resolve(event.transcriptPath);
+    if (!file.endsWith('.jsonl') || !this.folders.some((folder) => contained(folder, file))) return;
+    if (!this.transcripts.has(file)) {
+      if (this.transcripts.size >= 64)
+        this.transcripts.delete(this.transcripts.keys().next().value);
+      this.transcripts.set(file, {
+        sessionId: event.sessionId,
+        pending: new Map(),
+        terminals: new Map(),
+      });
+    }
+    const cursor = this.transcripts.get(file);
+    if (cursor.sessionId !== event.sessionId) return;
+    cursor.lastEvent = Math.max(event.at, cursor.lastEvent || 0);
+    if (event.turnId) cursor.pending.set(event.turnId, event.at);
+    if (cursor.pending.size > BATCH) cursor.pending.delete(cursor.pending.keys().next().value);
   }
   async readTranscript(file, cursor) {
     let handle;
     try {
       const real = await fsp.realpath(file);
-      const home = await fsp.realpath(this.codexHome);
+      const home = await fsp.realpath(this.home);
       if (
         !['sessions', 'archived_sessions'].some((folder) =>
-          real.startsWith(path.join(home, folder) + path.sep),
+          contained(path.join(home, folder), real),
         )
       )
         return;
-      handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      handle = await fsp.open(file, READ_ONLY);
       const stat = await handle.stat();
       if (!stat.isFile() || stat.uid !== process.getuid()) return;
-      if (cursor.offset === null || stat.ino !== cursor.ino || stat.size < cursor.offset) {
-        cursor.offset = Math.max(0, stat.size - 256 * 1024);
-        cursor.remainder = '';
-        cursor.skipLine = cursor.offset > 0;
-        cursor.ino = stat.ino;
+      const identity = stat.dev + ':' + stat.ino;
+      if (cursor.identity !== identity || cursor.offset > stat.size) {
+        const header = Buffer.alloc(Math.min(64 * 1024, stat.size));
+        const { bytesRead } = await handle.read(header, 0, header.length, 0);
+        const end = header.subarray(0, bytesRead).indexOf(10);
+        if (end < 0) return;
+        const meta = JSON.parse(header.subarray(0, end).toString('utf8'));
+        if (
+          meta.type !== 'session_meta' ||
+          (meta.payload?.session_id || meta.payload?.id) !== cursor.sessionId
+        )
+          return;
+        cursor.offset = Math.max(end + 1, stat.size - MAX_LINE);
+        cursor.remainder = Buffer.alloc(0);
+        const previous = Buffer.alloc(1);
+        await handle.read(previous, 0, 1, cursor.offset - 1);
+        cursor.skipLine = previous[0] !== 10;
+        cursor.identity = identity;
+        cursor.terminals.clear();
       }
-      const bytes = Math.min(256 * 1024, stat.size - cursor.offset);
+      const bytes = Math.min(CHUNK, stat.size - cursor.offset);
       if (!bytes) return;
       const buffer = Buffer.alloc(bytes);
       const { bytesRead } = await handle.read(buffer, 0, bytes, cursor.offset);
       cursor.offset += bytesRead;
-      const lines = (cursor.remainder + buffer.subarray(0, bytesRead).toString('utf8')).split('\n');
-      cursor.remainder = lines.pop();
-      if (cursor.skipLine) {
-        lines.shift();
+      const data = Buffer.concat([cursor.remainder, buffer.subarray(0, bytesRead)]);
+      let start = 0;
+      for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
+        if (!cursor.skipLine && end - start <= MAX_LINE)
+          this.readTerminal(data.subarray(start, end), cursor);
         cursor.skipLine = false;
+        start = end + 1;
       }
-      if (cursor.remainder.length > 256 * 1024) {
-        cursor.remainder = '';
+      cursor.remainder = data.subarray(start);
+      if (cursor.remainder.length > MAX_LINE || cursor.skipLine) {
+        cursor.remainder = Buffer.alloc(0);
         cursor.skipLine = true;
       }
-      for (const line of lines) {
-        if (this.closed) return;
-        try {
-          const record = JSON.parse(line);
-          if (
-            record.type === 'event_msg' &&
-            ['task_complete', 'turn_complete', 'turn_aborted'].includes(record.payload?.type)
-          ) {
-            const payload = {
-              type: record.payload.type,
-              failed: Boolean(record.payload.error),
-              turn_id: record.payload.turn_id,
-              root_turn_id: record.payload.root_turn_id,
-            };
-            this.terminals.set(
-              cursor.sessionId + '\0' + (payload.turn_id || payload.root_turn_id),
-              { sessionId: cursor.sessionId, payload, at: Date.parse(record.timestamp) },
-            );
-            if (this.terminals.size > 256)
-              this.terminals.delete(this.terminals.keys().next().value);
-          }
-        } catch {
-          /* Prompts, responses, and malformed records are never retained. */
-        }
-      }
     } catch {
-      /* Rollouts may be delayed, moved, absent, or truncated. Keep outcome unknown. */
+      // Session files can be delayed, moved, truncated or unavailable.
     } finally {
       await handle?.close();
     }
   }
+  readTerminal(line, cursor) {
+    try {
+      const record = JSON.parse(line.toString('utf8'));
+      const payload = record.payload;
+      if (
+        record.type !== 'event_msg' ||
+        !['task_complete', 'turn_complete', 'turn_aborted'].includes(payload?.type)
+      )
+        return;
+      const turnId = payload.turn_id || payload.root_turn_id;
+      const at = Date.parse(record.timestamp);
+      if (!identifier(turnId) || !Number.isFinite(at)) return;
+      cursor.terminals.set(turnId, {
+        payload: { type: payload.type, turn_id: turnId, failed: Boolean(payload.error) },
+        at,
+      });
+      if (cursor.terminals.size > BATCH)
+        cursor.terminals.delete(cursor.terminals.keys().next().value);
+    } catch {
+      // Discard malformed lines. Keep only terminal metadata.
+    }
+  }
+  async prune(names, now) {
+    const maxAge = names.length > 768 ? 30000 : RETAIN_MS;
+    let removed = 0;
+    for (const name of names) {
+      if (this.closed || removed >= BATCH) return;
+      const isReceiver = RECEIVER_NAME.test(name) || RECEIVER_TEMP.test(name);
+      if (!isReceiver && !/^event-[0-9]+-[a-f0-9-]+\.json(?:\.tmp)?$/.test(name)) continue;
+      const file = path.join(this.root, name);
+      if (file === this.receiver) continue;
+      try {
+        const stat = await fsp.lstat(file);
+        if (
+          stat.isFile() &&
+          stat.uid === process.getuid() &&
+          now - stat.mtimeMs > (isReceiver ? 30000 : maxAge)
+        ) {
+          await fsp.unlink(file);
+          removed++;
+        }
+      } catch {
+        // Another receiver can prune concurrently.
+      }
+    }
+  }
   dispose() {
     this.closed = true;
-    clearInterval(this.poll);
+    clearTimeout(this.timer);
+    this.watcher?.close();
     try {
       fs.unlinkSync(this.receiver);
     } catch {
-      /* Missing receiver is already disabled. */
+      // The receiver is already absent or its lease will expire.
     }
   }
 }
-module.exports = { ActivityEvents, RETAIN_MS };
+module.exports = { ActivityEvents };

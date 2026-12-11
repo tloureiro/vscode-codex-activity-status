@@ -41,11 +41,10 @@ test('activity beacon uses only its own text and foreground with accessible labe
   assert.equal(item.color, undefined);
   assert.doesNotMatch(item.text, /█/);
   model.enabled = true;
-  model.health.code = 'repair';
+  model.health.code = 'update';
   presenter.update(model);
   assert.doesNotMatch(item.text, /█/);
-  assert.equal(item.command, 'codexActivity.repair');
-  presenter.dispose();
+  assert.equal(item.command, 'codexActivity.setup');
 });
 
 test('beacon width is bounded and idle or stale signals remain compact', () => {

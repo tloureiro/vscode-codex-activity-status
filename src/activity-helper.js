@@ -13,6 +13,7 @@ const EVENTS = new Set([
   'PostToolUse',
   'Stop',
   'Interrupt',
+  'PreModelRequest',
 ]);
 const MAX_INPUT = 8 * 1024 * 1024;
 
@@ -56,12 +57,19 @@ function emit(raw, config) {
   const input = JSON.parse(raw);
   if (
     !EVENTS.has(input.hook_event_name) ||
+    input.review_only === true ||
+    input.agent_id ||
+    (input.hook_event_name === 'PreModelRequest' &&
+      (input.kind === 'background_compaction' ||
+        (input.thread_id && input.thread_id !== input.session_id))) ||
     typeof input.session_id !== 'string' ||
+    !input.session_id ||
     input.session_id.length > 512
   )
     return false;
-  if (typeof input.cwd !== 'string' || !path.isAbsolute(input.cwd)) return false;
-  const cwd = fs.realpathSync(input.cwd);
+  const workspace = input.workspace_cwd || input.cwd;
+  if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) return false;
+  const cwd = fs.realpathSync(workspace);
   const relative = path.relative(config.project, cwd);
   if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
     return false;
@@ -96,21 +104,19 @@ function emit(raw, config) {
 }
 
 function main() {
-  let raw = '';
+  const chunks = [];
   let size = 0;
   const deadline = setTimeout(() => process.exit(0), 700);
   process.stdin.on('error', () => process.exit(0));
   process.stdin.on('data', (chunk) => {
     size += chunk.length;
     if (size > MAX_INPUT) process.exit(0);
-    raw += chunk;
+    chunks.push(chunk);
   });
   process.stdin.on('end', () => {
     try {
-      const config = JSON.parse(
-        fs.readFileSync(path.join(__dirname, 'observer-config.json'), 'utf8'),
-      );
-      emit(raw, config);
+      const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'installation.json'), 'utf8'));
+      emit(Buffer.concat(chunks, size).toString('utf8'), config);
     } catch {
       /* Every observer failure is an ordinary, silent success exit. */
     } finally {

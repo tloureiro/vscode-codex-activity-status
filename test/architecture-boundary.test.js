@@ -13,8 +13,8 @@ test('activity UI uses a public webview and has no production dependencies', () 
   assert.equal(manifest.contributes.views.codexActivity[0].type, 'webview');
   assert.equal(manifest.contributes.viewsContainers.panel[0].id, 'codexActivity');
   assert.ok(
-    Object.keys(manifest.contributes.configuration.properties).every(
-      (key) => key.startsWith('codexCompletion.') || key.startsWith('codexActivity.'),
+    Object.keys(manifest.contributes.configuration.properties).every((key) =>
+      key.startsWith('codexActivity.'),
     ),
   );
 });
@@ -44,26 +44,23 @@ test('active runtime has no interception, private status-color, or workspace-ove
 });
 
 test('legacy knowledge is isolated to removal logic', () => {
-  const integration = fs.readFileSync(path.join(sourceDirectory, 'integration.js'), 'utf8');
-  assert.match(integration, /cleanupLegacy/);
-  assert.match(integration, /restoreProxy/);
+  const integration = fs.readFileSync(path.join(sourceDirectory, 'legacy-cleanup.js'), 'utf8');
+  assert.match(integration, /class LegacyCleanup/);
+  assert.match(integration, /async remove\(/);
+  assert.match(fs.readFileSync(path.join(sourceDirectory, 'setup.js'), 'utf8'), /cleanupLegacy/);
   assert.doesNotMatch(integration, /require\(['"]node:(?:net|child_process)['"]\)/);
 });
 
-test('palette has five distinct actions and legacy code can only remove integrations', () => {
+test('palette separates setup, project maintenance and legacy cleanup and legacy code can only remove integrations', () => {
   assert.deepEqual(manifest.contributes.commands.map((entry) => entry.command).sort(), [
     'codexActivity.acknowledge',
     'codexActivity.chooseScope',
+    'codexActivity.cleanupLegacy',
     'codexActivity.diagnostics',
-    'codexActivity.repair',
+    'codexActivity.manageHooks',
+    'codexActivity.setup',
     'codexActivity.show',
   ]);
-  const integration = fs.readFileSync(path.join(sourceDirectory, 'integration.js'), 'utf8');
+  const integration = fs.readFileSync(path.join(sourceDirectory, 'legacy-cleanup.js'), 'utf8');
   assert.doesNotMatch(integration, /installOwnedNotify|launcherScript|ensure\(\)|migrate\(\)/);
-  assert.equal(
-    Object.keys(manifest.contributes.configuration.properties).some((key) =>
-      key.startsWith('codexCompletion.'),
-    ),
-    false,
-  );
 });

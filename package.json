@@ -2,7 +2,7 @@
   "name": "codex-activity-status",
   "displayName": "Codex Activity",
   "description": "A colored status-bar beacon for Codex activity, with opt-in project hooks and an optional detail panel.",
-  "version": "0.4.5",
+  "version": "0.5.2",
   "publisher": "tloureiro",
   "license": "MIT",
   "engines": {
@@ -12,6 +12,11 @@
     "Other"
   ],
   "main": "./src/extension.js",
+  "files": [
+    "LICENSE",
+    "media/activity.svg",
+    "src/*.js"
+  ],
   "extensionKind": [
     "ui"
   ],
@@ -45,7 +50,8 @@
     "@eslint/js": "10.0.1",
     "@vscode/test-electron": "3.1.0",
     "@vscode/vsce": "4.0.0",
-    "eslint": "10.13.0",
+    "acorn": "8.19.0",
+    "eslint": "10.16.0",
     "globals": "17.13.0",
     "prettier": "3.9.10"
   },
@@ -61,8 +67,16 @@
         "title": "Codex Activity: Show Panel"
       },
       {
-        "command": "codexActivity.repair",
-        "title": "Codex Activity: Repair or Set Up"
+        "command": "codexActivity.setup",
+        "title": "Codex Activity: Set Up Project"
+      },
+      {
+        "command": "codexActivity.manageHooks",
+        "title": "Codex Activity: Manage Project Hooks"
+      },
+      {
+        "command": "codexActivity.cleanupLegacy",
+        "title": "Codex Activity: Clean Up Legacy Integration"
       },
       {
         "command": "codexActivity.acknowledge",

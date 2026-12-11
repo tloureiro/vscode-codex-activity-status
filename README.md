@@ -5,7 +5,7 @@ local macOS VS Code. It uses solid block characters and foreground color in this
 extension's own item, with no extra editor-height cost. It does not recolor chrome
 backgrounds, write theme settings, patch VS Code, or intercept Codex's execution.
 
-- **Blue — Working:** a prompt or tool activity signal was observed.
+- **Blue — Working:** a prompt, model request or tool activity signal was observed.
 - **Amber — Attention requested:** an approval or question signal was observed.
 - **Purple — Finished:** an existing session record confirmed turn completion.
 - Failed, interrupted, stale and unconfirmed outcomes have separate presentations.
@@ -20,30 +20,22 @@ observed conversation, or aggregate all conversations in that project.
 ./install.sh
 ```
 
-Reload VS Code, then run **Codex Activity: Repair or Set Up**.
-The confirmation explains the exact project files being added. Setup requires
-an independently installed Node.js 18+ runtime; it detects common locations or
-uses `codexActivity.nodePath`.
+Reload VS Code after installing an update. A project with working hooks resumes
+monitoring automatically when enabled.
 
-Setup creates `.codex/hooks.json` and a standalone helper under
-`.codex/codex-activity/`, adding rules to `.codex/.gitignore` so the new hook file
-and helper stay local. The ignore file also ignores itself. Setup stores local
-enablement in VS Code extension storage and does not create `.vscode/settings.json`
-or change workspace settings. No Git commands or Git metadata edits are involved. An
-existing hook file is left untouched: this first version refuses to overwrite or
-merge unrelated hooks. Ignore rules cannot untrack already tracked files.
+For a new project, click **Codex: set up project** in the status bar or run
+**Codex Activity: Set Up Project**. Review the files and confirm for that project.
+Setup requires a standalone Node.js 18+ installation. It detects common locations
+or uses the absolute path in `codexActivity.nodePath`.
 
-In the VS Code Codex sidebar, open **Codex settings → Hooks**. Review this project's
-seven hooks labelled **Codex Activity — …**, expand their details, and allow them.
-The labels identify session start, prompt submission, tool start, permission requests,
-tool finish, turn stop and interruption. Then start a new chat. Installation does not bypass trust or modify
-your Codex user configuration. Codex manages trust separately and may write its
-own trust records there. Both project trust and hook trust are required.
+Setup adds `.codex/hooks.json`, a helper and installation record under
+`.codex/codex-activity/`, and local ignore rules in `.codex/.gitignore`. It stores
+enablement in VS Code workspace storage. If the project already has its own
+`hooks.json`, the setup dialog explains the conflict and offers to open the file.
 
-If an older installation shows “Hook 1” through “Hook 7”, run **Codex Activity:
-Repair or Set Up** after updating the extension. Confirm the project
-update to add the labels, then review the updated definitions in Codex settings →
-Hooks. Changed definitions may require approval again. CLI users can use `/hooks`.
+In the Codex sidebar, open **Codex settings → Hooks**, review the **Codex Activity**
+entries, and allow them in Codex. Start a new chat in that project. VS Code
+workspace trust, Codex project trust and Codex hook trust are separate.
 
 No extra panel needs to stay open. Keep VS Code's existing status bar visible;
 `codexActivity.beaconWidth` adjusts the strip width (24 block characters by
@@ -57,50 +49,48 @@ strip continues working while that panel is closed.
 
 ## Independence and limitations
 
-Seven short asynchronous hooks write only event/session/turn/project/tool
-metadata into private local storage while a receiver is active. The helper
-returns no decisions or model context. It does not connect to VS Code, run an
-app-server, install a service, change the Codex executable, or inspect private
-extension objects. A missing receiver/helper or hung observer did not prevent
-Codex turns from completing in disposable-profile tests.
+Eight asynchronous command hooks publish only event metadata to temporary
+storage while a window is listening. Filesystem notifications wake the observer,
+with polling as a fallback. The helper returns a neutral exit and sends nothing
+to Codex. A missing, unavailable or hung helper leaves Codex able to continue
+in the tested failure cases.
 
-Signals can arrive late, out of order, or be lost. Blue does not guarantee active
-processing; amber does not prove a human is still needed. A stop hook alone does
-not mean success: completion is confirmed by a bounded read of the matching
-existing Codex session file. Missing/unsupported records stay unconfirmed. After
-two minutes without fresh activity, an unfinished turn becomes unknown.
+Blue signals recent activity. Amber signals an observed permission or question
+request. An unfinished turn becomes unknown after two minutes without fresh
+signals. Purple requires a matching terminal record in the existing Codex
+session file. The time to confirm an outcome depends on Codex writing that record.
+A window starts receiving new activity when monitoring begins, so opening or
+reloading a window won't replay earlier spool events. Only confirmed unread
+outcomes persist.
 
-Routing is **project/thread based**. Two windows opening the same project can
-show the same conversations. There is no claim of automatic exclusive window
-ownership. Use **Choose Project or Conversation** to select the displayed scope.
+Routing is **project/thread based**. Windows on the same project can see the same
+conversation. Use **Choose Project or Conversation** to pin a conversation in
+that workspace. The extension cannot identify which window owns a Codex chat
+or definitively tell whether a reported approval is still waiting.
 
-## Removal and upgrades
+## Updates and cleanup
 
-Run **Codex Activity: Repair or Set Up** for installation, missing-file recovery,
-helper/runtime updates and old integration cleanup. One reviewed confirmation
-repairs the selected project and removes recognized legacy notify blocks, TOML/JSON
-activity hooks, proxy overrides and old helper files. Your global sound hooks
-and their trust records are preserved; project activity hooks run alongside them.
-Startup never migrates
-configuration. Unowned or edited project files require manual review; they are
-never overwritten. Codex hook trust remains a separate review.
+For an eligible project whose registered hooks and ignore rules are intact,
+Codex Activity restores a missing helper from the exact copy recorded at setup.
+Setup in 0.5.2 or later also authorizes newer helper versions under those same
+hook definitions. Monitor and helper maintenance pause when disabled. A removed
+hook registration, edited files, a moved project or a missing Node executable
+may require a project review. Changes to hook definitions still go through
+Codex's trust review.
 
-The same dialog offers **Remove Project Hooks** and, when legacy artifacts exist,
-**Clean Up Legacy Only**. Removal preserves edited/unrelated files, ignore rules
-and Codex trust records. Restart the Codex chat after changes. Legacy-only cleanup
-also works without an open project.
+- **Manage Project Hooks** reviews available updates, removes owned hooks, opens
+  the hook file or clears the selected project's activity in this workspace.
+  A working 0.4 installation stays usable. An explicit update adds the model
+  request hook and removes the old helper configuration file.
+- **Clean Up Legacy Integration** is a separate command for old global notify,
+  hook and proxy integrations. It previews recognized artifacts before removal.
+  Codex keeps its trust records, and a hook whose position changes may need to
+  be reviewed again.
+- **Show Diagnostics** reports project setup, observer status and recent events.
+  The old setup and repair command IDs still work for existing keybindings.
 
-The command palette has **5 actions**:
-
-- **Codex Activity: Repair or Set Up**
-- **Codex Activity: Show Panel**
-- **Codex Activity: Acknowledge**
-- **Codex Activity: Choose Project or Conversation**
-- **Codex Activity: Show Diagnostics**
-
-Old command IDs remain callable for saved keybindings but add no palette entries.
-The unused completion-only settings and color contribution have been removed.
-See the [artifact review](https://github.com/tloureiro/vscode-codex-activity-status/blob/HEAD/docs/MAINTENANCE.md) for the pruning decisions.
+See the [integration guide](https://github.com/tloureiro/vscode-codex-activity-status/blob/HEAD/docs/INTEGRATION.md)
+for artifact ownership and lifecycle details.
 
 ## Settings
 
@@ -111,8 +101,9 @@ See the [artifact review](https://github.com/tloureiro/vscode-codex-activity-sta
 | `codexActivity.nodePath`        | empty   | Detect Node, or choose an absolute standalone runtime path for setup |
 | `codexActivity.beaconWidth`     | `24`    | Strip width in solid block characters (8–48)                         |
 
-Disabling monitoring removes this window's receiver immediately. Other windows
-can continue observing the same project. Hooks return without publishing events
+Disabling monitoring removes this window's receiver immediately. Other enabled
+windows can continue observing the same project. Project hooks stay installed
+until you explicitly remove them. Hooks return without publishing events
 once no live receiver remains. No background monitoring daemon is installed.
 
 ## Development

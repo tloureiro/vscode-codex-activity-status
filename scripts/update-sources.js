@@ -221,4 +221,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { options };
+module.exports = { installedExtension };

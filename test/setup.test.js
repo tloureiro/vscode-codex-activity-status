@@ -6,11 +6,11 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
-const { Integration } = require('../src/integration');
+const { LegacyCleanup } = require('../src/legacy-cleanup');
 const { ProjectHooks } = require('../src/project-hooks');
 
 function fixture(t) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'activity-repair-')));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'activity-setup-')));
   const home = path.join(root, 'codex-home');
   const workspace = path.join(root, 'project');
   fs.mkdirSync(home);
@@ -48,34 +48,33 @@ function fixture(t) {
       showInformationMessage: async () => {},
     },
   };
-  class LocalIntegration extends Integration {
+  class LocalCleanup extends LegacyCleanup {
     constructor(v, c) {
       super(v, c, { codexHome: home });
     }
   }
-  const file = path.resolve(__dirname, '../src/repair.js');
+  const file = path.resolve(__dirname, '../src/setup.js');
   const localRequire = createRequire(file);
   const sandbox = {
     module: { exports: {} },
     require: (id) =>
-      id === './integration' ? { Integration: LocalIntegration } : localRequire(id),
+      id === './legacy-cleanup' ? { LegacyCleanup: LocalCleanup } : localRequire(id),
   };
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: file });
   const hooks = new ProjectHooks(workspace, path.resolve(__dirname, '..'), { tmp: root });
-  const repair = new sandbox.module.exports.Repair(vscode, context, {
+  const setup = new sandbox.module.exports.Setup(vscode, context, {
     refresh() {},
-    available: () => available,
-    chooseProject: async () => ({ name: 'test', hooks }),
+    contains: () => available,
+    chooseProject: async () => available && { name: 'test', hooks },
     settings: () => ({ nodePath: process.execPath }),
     disposed: () => false,
     openHooks: async () => {},
-    stop() {},
-    installed: async () => {},
+    clear: async () => {},
   });
-  const integration = new LocalIntegration(vscode, context);
+  const integration = new LocalCleanup(vscode, context);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return {
-    repair,
+    setup,
     hooks,
     integration,
     memory,
@@ -102,87 +101,78 @@ function fixture(t) {
   };
 }
 
-test('one consent repairs project hooks and removes legacy configuration and artifacts', async (t) => {
+test('fresh setup is project-only even with malformed legacy configuration', async (t) => {
   const f = fixture(t);
   f.legacy();
-  const sounds = `\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/usr/bin/afplay /System/Library/Sounds/Sosumi.aiff"\ntimeout = 3\n\n[[hooks.PermissionRequest]]\n[[hooks.PermissionRequest.hooks]]\ntype = "command"\ncommand = "/usr/bin/afplay /System/Library/Sounds/Ping.aiff"\ntimeout = 3\n\n[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "keep-stop"\n[hooks.state."config.toml:permission_request:0:0"]\ntrusted_hash = "keep-permission"\n`;
-  fs.appendFileSync(f.integration.config, sounds);
-  f.choose('Repair and Set Up');
-  await f.repair.run();
+  fs.writeFileSync(f.integration.hooksJson, '{broken');
+  const before = fs.readFileSync(f.integration.config);
+  f.choose('Set Up Project');
+  await f.setup.run();
   assert.equal(f.prompts.length, 1);
+  assert.match(f.prompts[0][0], /Set up Codex Activity/);
+  assert.doesNotMatch(f.prompts[0][1].detail, /repair|legacy/i);
   assert.equal(f.hooks.status().code, 'installed');
-  assert.equal(f.integration.plan().needed, false);
-  assert.equal(fs.readFileSync(f.integration.config, 'utf8'), 'model = "fixture"\n' + sounds);
+  assert.deepEqual(fs.readFileSync(f.integration.config), before);
+  assert.equal(fs.readFileSync(f.integration.hooksJson, 'utf8'), '{broken');
+  assert.equal(fs.existsSync(f.integration.launcher), true);
   assert.equal(f.memory.get('activityEnabled'), true);
-  assert.match(f.prompts[0][1].detail, /Codex trust remains a separate review/);
 });
 
-test('cancelling combined repair changes neither legacy nor project files', async (t) => {
+test('cancelling first-time setup changes neither project nor legacy files', async (t) => {
   const f = fixture(t);
   f.legacy();
-  const before = fs.readFileSync(f.integration.config);
-  await f.repair.run();
-  assert.deepEqual(fs.readFileSync(f.integration.config), before);
-  assert.equal(fs.existsSync(f.integration.launcher), true);
+  await f.setup.run();
+  assert.equal(f.integration.plan().needed, true);
   assert.equal(fs.existsSync(f.hooks.codex), false);
   assert.equal(f.memory.size, 0);
 });
 
-test('legacy cleanup remains available without a workspace', async (t) => {
+test('legacy cleanup is explicitly confirmed and works without a workspace', async (t) => {
   const f = fixture(t);
   f.legacy();
   f.noWorkspace();
-  f.choose('Clean Up Legacy Only');
-  await f.repair.run();
+  await f.setup.run('legacy');
+  assert.equal(f.integration.plan().needed, true);
+  f.choose('Clean Up Legacy Integration');
+  await f.setup.run('legacy');
   assert.equal(f.integration.plan().needed, false);
   assert.equal(fs.existsSync(f.hooks.codex), false);
 });
 
-test('project conflicts still allow explicit legacy cleanup and preserve unowned hooks', async (t) => {
+test('changed project files abort setup and preserve the new file', async (t) => {
   const f = fixture(t);
   f.legacy();
-  fs.mkdirSync(f.hooks.codex);
-  const custom = '{"hooks":{"Stop":[]}}';
-  fs.writeFileSync(f.hooks.hooksFile, custom);
-  f.choose('Clean Up Legacy Only');
-  await f.repair.run();
-  assert.equal(f.prompts[0].includes('Repair and Set Up'), false);
-  assert.equal(f.integration.plan().needed, false);
-  assert.equal(fs.readFileSync(f.hooks.hooksFile, 'utf8'), custom);
-});
-
-test('changed project files abort before legacy cleanup', async (t) => {
-  const f = fixture(t);
-  f.legacy();
-  f.choose('Repair and Set Up');
+  f.choose('Set Up Project');
   f.review(() => {
     fs.mkdirSync(f.hooks.codex);
     fs.writeFileSync(f.hooks.hooksFile, 'user edit');
   });
-  await assert.rejects(f.repair.run(), /changed during confirmation/);
+  await assert.rejects(f.setup.run(), /changed during confirmation/);
   assert.equal(f.integration.plan().needed, true);
   assert.equal(fs.readFileSync(f.hooks.hooksFile, 'utf8'), 'user edit');
 });
 
-test('lost workspace trust aborts both parts of a combined repair', async (t) => {
+test('lost workspace trust or removed workspace folder cancels project setup', async (t) => {
   const f = fixture(t);
-  f.legacy();
-  f.choose('Repair and Set Up');
+  f.choose('Set Up Project');
   f.review(() => {
     f.vscode.workspace.isTrusted = false;
   });
-  await assert.rejects(f.repair.run(), /trust changed/);
-  assert.equal(f.integration.plan().needed, true);
+  await assert.rejects(f.setup.run(), /trust changed/);
   assert.equal(fs.existsSync(f.hooks.codex), false);
 });
 
-test('removal from the consolidated action keeps legacy cleanup a separate choice', async (t) => {
+test('removal does not accept a fresh plan after the original approval', async (t) => {
   const f = fixture(t);
   f.legacy();
   f.hooks.install(f.hooks.plan(process.execPath));
   f.choose('Remove Project Hooks');
-  await f.repair.run();
+  f.review(() => f.hooks.install(f.hooks.plan(process.execPath)));
+  await assert.rejects(f.setup.run('remove'), /changed during confirmation/);
+  assert.equal(fs.existsSync(f.hooks.hooksFile), true);
+  f.review(() => {});
+  await f.setup.run('remove');
   assert.equal(fs.existsSync(f.hooks.hooksFile), false);
   assert.equal(f.integration.plan().needed, true);
-  assert.equal(fs.existsSync(f.hooks.ignoreFile), true);
+  assert.equal(fs.existsSync(f.hooks.ignoreFile), false);
 });

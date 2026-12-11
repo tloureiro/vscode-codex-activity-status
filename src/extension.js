@@ -6,7 +6,7 @@ const { ActivityState } = require('./activity-state');
 const { ActivityEvents } = require('./activity-events');
 const { ActivityView, presentation } = require('./activity-view');
 const { StatusPresenter } = require('./status-presenter');
-const { Repair } = require('./repair');
+const { Setup } = require('./setup');
 let controller;
 async function activate(context) {
   function settings() {
@@ -25,11 +25,12 @@ async function activate(context) {
   context.subscriptions.push(output, status);
   const presenter = new StatusPresenter(status);
   const projects = new Map();
-  let selectedProject = context.workspaceState.get('activityProject');
-  let selectedSession = null;
+  const savedScope = context.workspaceState.get('activityScope');
+  let selectedProject = savedScope?.project ?? context.workspaceState.get('activityProject');
+  let selectedSession = savedScope?.session ?? null;
   let disposed = false;
-  let promptTimer;
   let saveTimer;
+  let saving = Promise.resolve();
   let focused = vscode.window.state.focused;
   let error = '';
   const trace = [];
@@ -38,14 +39,22 @@ async function activate(context) {
     trace.push({ at: new Date().toISOString(), event, ...detail });
     if (trace.length > 50) trace.shift();
   }
-  function model() {
+  function saveScope() {
+    return context.workspaceState.update('activityScope', {
+      project: selectedProject,
+      session: selectedSession,
+    });
+  }
+  function model({ enabled } = settings()) {
     const project = selected();
     return {
-      enabled: settings().enabled,
+      enabled,
       project: project?.hooks.project || null,
       projectName: project?.name || '',
       sessionId: selectedSession,
-      health: project?.health || { code: 'unsupported', detail: 'Open a local macOS project.' },
+      health: project
+        ? { code: project.health.code, detail: project.health.detail }
+        : { code: 'unsupported', detail: 'Open a local macOS project.' },
       summary: project?.state.summary(Date.now(), selectedSession) || {
         state: 'idle',
         unread: 0,
@@ -54,23 +63,22 @@ async function activate(context) {
       },
     };
   }
-  const view = new ActivityView(model, (action) =>
-    guarded(async () => {
-      if (action === 'repair') await repair.run();
-      if (action === 'acknowledge') await acknowledge();
-      if (action === 'select') await chooseScope();
-      if (action === 'openHooks') await openHooks();
-    }),
-  );
+  const view = new ActivityView(model, {
+    setup: () => guarded(() => setup.run('setup', selected())),
+    manage: () => guarded(() => setup.run('manage', selected())),
+    acknowledge: () => guarded(acknowledge),
+    select: () => guarded(chooseScope),
+  });
   context.subscriptions.push(
     view,
     vscode.window.registerWebviewViewProvider('codexActivity.panel', view),
   );
   function render() {
     if (disposed) return;
-    const current = model();
-    presenter.update(current, settings().beaconWidth);
-    view.update();
+    const preferences = settings();
+    const current = model(preferences);
+    presenter.update(current, preferences.beaconWidth);
+    view.update(current);
   }
   async function guarded(action) {
     try {
@@ -84,18 +92,29 @@ async function activate(context) {
   }
   function persist() {
     clearTimeout(saveTimer);
-    if (!disposed)
-      saveTimer = setTimeout(
-        () => save().catch((caught) => output.appendLine(caught.message)),
-        700,
-      );
+    if (!disposed) saveTimer = setTimeout(() => save().catch(() => {}), 700);
   }
-  async function save() {
-    for (const project of projects.values())
-      await context.workspaceState.update(project.key, project.state.serialize());
+  function save() {
+    const writes = [...projects.values()].filter((project) => project.dirty);
+    for (const project of writes) project.dirty = false;
+    const snapshots = writes.map((project) => [project.key, project.state.serialize()]);
+    const result = saving.then(async () => {
+      for (const [key, snapshot] of snapshots) await context.workspaceState.update(key, snapshot);
+    });
+    saving = result.catch((caught) => {
+      for (const project of writes) project.dirty = true;
+      output.appendLine(caught.message);
+    });
+    return result;
+  }
+  function stop(project) {
+    project.events?.dispose();
+    project.events = null;
+    project.state.resetLive();
   }
   function refresh() {
     if (disposed) return;
+    const { enabled, nodePath } = settings();
     const local =
       process.platform === 'darwin' && !vscode.env.remoteName && vscode.workspace.isTrusted
         ? (vscode.workspace.workspaceFolders || []).filter((folder) => folder.uri.scheme === 'file')
@@ -109,25 +128,46 @@ async function activate(context) {
         let project = projects.get(id);
         if (!project) {
           const key = 'activityState.' + hash(id).slice(0, 24);
+          const saved = context.workspaceState.get(key, []);
+          const state = new ActivityState(saved);
           project = {
             hooks,
             name: folder.name,
             key,
-            state: new ActivityState(context.workspaceState.get(key, [])),
+            state,
+            dirty: Array.isArray(saved) && saved.length !== state.serialize().length,
           };
           projects.set(id, project);
+          if (project.dirty) persist();
         }
-        project.health = hooks.status();
-        const shouldListen = settings().enabled && project.health.code === 'installed';
-        if (!shouldListen) {
-          project.events?.dispose();
-          project.events = null;
+        project.health = hooks.status(nodePath);
+        if (
+          enabled &&
+          !setup.busy &&
+          project.health.maintenance &&
+          Date.now() >= (project.maintenanceRetryAt || 0)
+        ) {
+          try {
+            const operation = project.health.maintenance;
+            project.health = hooks.maintain(nodePath);
+            if (project.health.code === 'installed' && !project.health.maintenance)
+              record('helperMaintenance', { project: project.name, operation });
+          } catch (caught) {
+            // Another host may be completing the same work. Ordinary I/O
+            // failures stay visible in diagnostics without recurring dialogs.
+            if (caught.code !== 'PROJECT_HOOKS_BUSY') {
+              project.maintenanceRetryAt = Date.now() + 30000;
+              output.appendLine(`Project helper maintenance (${project.name}): ${caught.message}`);
+              record('helperMaintenanceError', { project: project.name, detail: caught.message });
+            }
+            project.health = hooks.status(nodePath);
+          }
         }
+        const shouldListen = enabled && project.health.code === 'installed';
+        if (!shouldListen) stop(project);
         if (shouldListen && !project.events) {
           try {
-            const root = runtimeRoot(hooks.project);
-            if (root !== project.health.manifest.root)
-              throw new Error('Temporary storage location changed. Update the project helper.');
+            runtimeRoot(hooks.project);
             project.events = new ActivityEvents(
               project.health.manifest,
               (event) => {
@@ -138,20 +178,23 @@ async function activate(context) {
                   sessionId: event.sessionId,
                   turnId: event.turnId,
                 });
-                persist();
-                render();
               },
-              (sessionId, payload, at) => {
+              (sessionId, payload, at, unread) => {
                 if (disposed || !settings().enabled) return;
-                if (project.state.terminal(sessionId, payload, at)) {
+                if (project.state.terminal(sessionId, payload, at, unread)) {
                   record('terminal', { project: project.name, sessionId, turnId: payload.turn_id });
-                  persist();
-                  render();
+                  if (unread) {
+                    project.dirty = true;
+                    persist();
+                  }
                 }
               },
               {
+                onBatch: () => {
+                  if (project === selected()) render();
+                },
                 onError: (caught) => {
-                  project.events = null;
+                  stop(project);
                   project.health = { code: 'error', detail: caught.message };
                   error = caught.message;
                   render();
@@ -169,7 +212,8 @@ async function activate(context) {
     }
     for (const [id, project] of projects)
       if (!retained.has(id)) {
-        project.events?.dispose();
+        if (project.dirty) save().catch(() => {});
+        stop(project);
         projects.delete(id);
       }
     if (!projects.has(selectedProject)) {
@@ -190,31 +234,30 @@ async function activate(context) {
       { title: 'Choose project for Codex Activity' },
     );
     if (!picked) return null;
-    selectedProject = picked.project.hooks.project;
-    selectedSession = null;
-    await context.workspaceState.update('activityProject', selectedProject);
-    render();
     return picked.project;
   }
-  const repair = new Repair(vscode, context, {
+  const setup = new Setup(vscode, context, {
     refresh,
-    available: () => projects.size > 0,
+    contains: (project) => projects.get(project.hooks.project) === project,
     chooseProject,
     settings,
     disposed: () => disposed,
     openHooks,
-    stop: (project) => {
-      project.events?.dispose();
-      project.events = null;
+    clear: async (project) => {
+      stop(project);
+      project.state = new ActivityState();
+      project.dirty = true;
+      if (project === selected()) {
+        selectedSession = null;
+        await saveScope();
+      }
+      await save();
     },
-    installed: (project) =>
-      context.workspaceState.update(
-        'activitySetupDismissed.' + hash(project.hooks.project).slice(0, 24),
-        true,
-      ),
   });
   async function acknowledge() {
-    selected()?.state.acknowledge(selectedSession);
+    const project = selected();
+    if (!project?.state.acknowledge(selectedSession)) return;
+    project.dirty = true;
     record('acknowledged');
     await save();
     render();
@@ -222,10 +265,12 @@ async function activate(context) {
   async function chooseScope() {
     const project = await chooseProject();
     if (!project) return;
+    const sessions = new Set(project.state.sessions());
+    if (project === selected() && selectedSession) sessions.add(selectedSession);
     const choice = await vscode.window.showQuickPick(
       [
         { label: 'All project conversations', sessionId: null },
-        ...project.state.sessions().map((sessionId) => ({
+        ...[...sessions].map((sessionId) => ({
           label: 'Thread ' + sessionId.slice(0, 8),
           description: sessionId,
           sessionId,
@@ -234,12 +279,13 @@ async function activate(context) {
       { title: 'Activity scope · ' + project.name },
     );
     if (choice) {
+      selectedProject = project.hooks.project;
       selectedSession = choice.sessionId;
+      await saveScope();
       render();
     }
   }
-  async function openHooks() {
-    const project = selected();
+  async function openHooks(project = selected()) {
     if (project && fs.existsSync(project.hooks.hooksFile))
       await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(project.hooks.hooksFile));
   }
@@ -253,6 +299,8 @@ async function activate(context) {
           projects: [...projects.values()].map((project) => ({
             project: project.hooks.project,
             status: project.health.code,
+            updateAvailable: Boolean(project.health.updateAvailable),
+            observing: Boolean(project.events),
           })),
           recentEvents: trace,
           error,
@@ -265,27 +313,36 @@ async function activate(context) {
   }
   const commands = {
     'codexActivity.show': () => vscode.commands.executeCommand('codexActivity.panel.focus'),
-    'codexActivity.repair': () => repair.run(),
-    // Keep old keybindings callable without contributing palette entries.
-    'codexActivity.installProjectHooks': () => repair.run(),
-    'codexActivity.removeProjectHooks': () => repair.run('remove'),
+    'codexActivity.setup': () => setup.run(),
+    'codexActivity.manageHooks': () => setup.run('manage'),
+    'codexActivity.cleanupLegacy': () => setup.run('legacy'),
     'codexActivity.acknowledge': acknowledge,
     'codexActivity.chooseScope': chooseScope,
     'codexActivity.diagnostics': diagnostics,
+  };
+  // Old keybindings share the same handlers as the current commands.
+  const compatibility = {
+    'codexActivity.repair': () =>
+      setup.run(selected()?.health.code === 'setup' ? 'setup' : 'manage'),
+    'codexActivity.installProjectHooks': commands['codexActivity.setup'],
+    'codexActivity.removeProjectHooks': () => setup.run('remove'),
     'codexActivity.openHooks': openHooks,
-    'codexCompletion.setup': () => repair.run(),
+    'codexCompletion.setup': commands['codexActivity.setup'],
     'codexCompletion.acknowledge': acknowledge,
     'codexCompletion.diagnostics': diagnostics,
-    'codexCompletion.cleanupLegacy': () => repair.run(),
-    'codexCompletion.removeIntegration': () => repair.run(),
+    'codexCompletion.cleanupLegacy': commands['codexActivity.cleanupLegacy'],
+    'codexCompletion.removeIntegration': commands['codexActivity.cleanupLegacy'],
   };
-  for (const [id, action] of Object.entries(commands))
+  for (const [id, action] of Object.entries({ ...commands, ...compatibility }))
     context.subscriptions.push(vscode.commands.registerCommand(id, () => guarded(action)));
   context.subscriptions.push(
     vscode.workspace.onDidChangeWorkspaceFolders(refresh),
     vscode.workspace.onDidChangeConfiguration((event) =>
       guarded(async () => {
-        if (event.affectsConfiguration('codexActivity.enabled'))
+        if (
+          event.affectsConfiguration('codexActivity.enabled') &&
+          context.workspaceState.get('activityEnabled') !== undefined
+        )
           await context.workspaceState.update('activityEnabled', undefined);
         if (event.affectsConfiguration('codexActivity')) refresh();
       }),
@@ -297,33 +354,15 @@ async function activate(context) {
       if (state.focused) refresh();
     }),
   );
-  const timer = setInterval(render, 2000);
-  timer.unref();
+  const healthTimer = setInterval(refresh, 5000);
+  healthTimer.unref();
   refresh();
-  promptTimer = setTimeout(
-    () =>
-      guarded(async () => {
-        const project = selected();
-        if (!project || !settings().enabled || project.health.code !== 'setup') return;
-        const key = 'activitySetupDismissed.' + hash(project.hooks.project).slice(0, 24);
-        if (context.workspaceState.get(key)) return;
-        const choice = await vscode.window.showInformationMessage(
-          'Show Codex project activity as a colored status-bar strip?',
-          'Review Hook Setup',
-          'Not Now',
-        );
-        if (choice === 'Review Hook Setup') await repair.run();
-        else await context.workspaceState.update(key, true);
-      }),
-    1200,
-  );
   controller = {
     async dispose() {
       if (disposed) return;
       disposed = true;
-      clearTimeout(promptTimer);
       clearTimeout(saveTimer);
-      clearInterval(timer);
+      clearInterval(healthTimer);
       for (const project of projects.values()) project.events?.dispose();
       await save();
     },
@@ -335,8 +374,6 @@ async function activate(context) {
     presentation: () => presentation(model()),
     beacon: () => presenter.snapshot(),
     panelVisible: () => Boolean(view.view?.visible),
-    host: process.pid,
-    statusAction: () => status.command,
   };
 }
 async function deactivate() {
