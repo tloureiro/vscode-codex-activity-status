@@ -1,8 +1,32 @@
-# Project activity integration
+# Codex activity integration
 
-Codex Activity 0.5.2 uses consented project hooks with public VS Code UI and
-workspace storage. The default remains the extension's colored status-bar
-strip. The optional panel opens on request.
+Codex Activity uses user or project hooks with public VS Code UI and workspace
+storage. The colored status-bar strip is the default. The optional panel opens
+on request.
+
+## Global setup
+
+Run `./install-global-hooks.sh` on macOS with standalone Node.js 18 or newer.
+The command adds eight asynchronous hooks to `$CODEX_HOME/hooks.json`, which
+defaults to `~/.codex/hooks.json`, and puts its observer and installation record
+in `codex-activity-status/` inside that Codex home. Existing entries keep their
+positions and settings. Running the installer again with the same Node path and
+observer is idempotent. Review the **Codex Activity (global)** entries in Codex
+settings and start a new chat. Codex controls hook trust.
+
+The extension checks the owned registration and observer before starting a
+receiver for each open, trusted local VS Code folder. It receives one stream
+per project in a private temporary directory specific to that Codex home.
+The helper matches the reported workspace directory to open folders, including
+parent folders, and publishes once per matched project with a live receiver.
+Several windows on the same folder read the same stream. Separate Codex homes
+use separate streams. A valid global installation takes precedence over this
+extension's project hooks so each window listens to a single source.
+
+To remove the global registration, remove the groups labeled **Codex Activity
+(global)** from the user hook file. The extension then falls back to installed
+project hooks. The installation record identifies the owned observer if you also
+want to remove that copy.
 
 ## Setup and maintenance
 
@@ -60,8 +84,8 @@ configuration. Trust applies to the declaration.
 
 **Clean Up Legacy Integration** is available with or without an open project.
 It previews recognized global notify blocks, old activity handlers, owned
-proxy overrides and helpers for explicit removal. Setup, startup and project
-updates do not inspect those targets. Global sound commands are not an
+proxy overrides and helpers for explicit removal. These legacy files are separate
+from the user-level hook registration. Global sound commands are not an
 ownership signature. Codex trust entries are kept. Removing an old handler can
 shift later hooks' positions, and Codex may request another review. Symlinked
 targets, malformed JSON and TOML edits involving multiline strings require

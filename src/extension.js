@@ -1,7 +1,10 @@
 'use strict';
 const fs = require('node:fs');
+const path = require('node:path');
 const vscode = require('vscode');
-const { ProjectHooks, runtimeRoot, hash } = require('./project-hooks');
+const { ProjectHooks, createProjectSpool, hash } = require('./project-hooks');
+const { globalHookStatus } = require('./global-hooks');
+const { projectSpool } = require('./activity-helper');
 const { ActivityState } = require('./activity-state');
 const { ActivityEvents } = require('./activity-events');
 const { ActivityView, presentation } = require('./activity-view');
@@ -119,6 +122,7 @@ async function activate(context) {
       process.platform === 'darwin' && !vscode.env.remoteName && vscode.workspace.isTrusted
         ? (vscode.workspace.workspaceFolders || []).filter((folder) => folder.uri.scheme === 'file')
         : [];
+    const global = local.length ? globalHookStatus() : null;
     const retained = new Set();
     for (const folder of local) {
       try {
@@ -140,7 +144,13 @@ async function activate(context) {
           projects.set(id, project);
           if (project.dirty) persist();
         }
-        project.health = hooks.status(nodePath);
+        project.health = global
+          ? {
+              code: 'installed',
+              scope: 'global',
+              detail: 'Global Codex Activity hooks are installed.',
+            }
+          : hooks.status(nodePath);
         if (
           enabled &&
           !setup.busy &&
@@ -163,13 +173,17 @@ async function activate(context) {
             project.health = hooks.status(nodePath);
           }
         }
-        const shouldListen = enabled && project.health.code === 'installed';
-        if (!shouldListen) stop(project);
+        const installation = global
+          ? { project: id, root: projectSpool(global.parent, id) }
+          : project.health.manifest;
+        const shouldListen = enabled && installation && project.health.code === 'installed';
+        if (!shouldListen || (project.events && project.events.root !== installation.root))
+          stop(project);
         if (shouldListen && !project.events) {
           try {
-            runtimeRoot(hooks.project);
+            createProjectSpool(path.dirname(installation.root), id);
             project.events = new ActivityEvents(
-              project.health.manifest,
+              installation,
               (event) => {
                 if (disposed || !settings().enabled) return;
                 project.state.accept(event);
@@ -190,6 +204,7 @@ async function activate(context) {
                 }
               },
               {
+                codexHome: global?.codexHome,
                 onBatch: () => {
                   if (project === selected()) render();
                 },
@@ -299,6 +314,7 @@ async function activate(context) {
           projects: [...projects.values()].map((project) => ({
             project: project.hooks.project,
             status: project.health.code,
+            hookScope: project.health.scope ?? 'project',
             updateAvailable: Boolean(project.health.updateAvailable),
             observing: Boolean(project.events),
           })),

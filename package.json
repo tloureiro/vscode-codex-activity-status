@@ -1,7 +1,7 @@
 {
   "name": "codex-activity-status",
   "displayName": "Codex Activity",
-  "description": "A colored status-bar beacon for Codex activity, with opt-in project hooks and an optional detail panel.",
+  "description": "A colored status-bar beacon for Codex activity, with user or project hooks and an optional detail panel.",
   "version": "0.5.2",
   "publisher": "tloureiro",
   "license": "MIT",
@@ -117,7 +117,7 @@
         "codexActivity.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Show activity signals in the existing status bar for projects where you explicitly installed hooks."
+          "description": "Show activity from installed global or project hooks in this workspace's status bar."
         },
         "codexActivity.autoAcknowledge": {
           "type": "boolean",

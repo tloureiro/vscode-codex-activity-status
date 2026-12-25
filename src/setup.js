@@ -16,6 +16,21 @@ class Setup {
       const project = target || (await this.options.chooseProject());
       if (!project) return;
       const { hooks, name } = project;
+      if (mode === 'setup' && project.health?.scope === 'global') {
+        if (this.options.settings().enabled) {
+          await this.vscode.window.showInformationMessage(project.health.detail);
+        } else if (
+          await this.confirm(
+            'Enable Monitoring',
+            `Enable Codex Activity in ${name}?`,
+            'Receive activity from the installed global hooks in this workspace.',
+            project,
+          )
+        ) {
+          await this.context.workspaceState.update('activityEnabled', true);
+        }
+        return;
+      }
       const status = hooks.status(this.options.settings().nodePath);
       if (mode === 'manage') {
         const choice = await this.vscode.window.showQuickPick(
@@ -124,7 +139,7 @@ class Setup {
     return true;
   }
   async cleanupLegacy() {
-    // Only this explicit action reads Codex user configuration.
+    // Reading and changing legacy integration files requires this explicit action.
     const { LegacyCleanup } = require('./legacy-cleanup');
     const integration = new LegacyCleanup(this.vscode, this.context);
     const plan = integration.plan();

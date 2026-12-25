@@ -57,5 +57,5 @@ fi
 "$code_bin" --install-extension "$vsix" --force "$@"
 
 printf '\nInstalled the current source. Run Developer: Reload Window in VS Code.\n'
-printf 'Existing project hooks resume after reload when monitoring is enabled.\n'
-printf 'For a new project, run Codex Activity: Set Up Project, then review its hooks in Codex settings → Hooks and start a new chat.\n'
+printf 'For one-time user setup, run ./install-global-hooks.sh and review the new hooks in Codex settings → Hooks.\n'
+printf 'For project-only setup, run Codex Activity: Set Up Project.\n'

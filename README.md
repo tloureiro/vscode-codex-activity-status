@@ -14,16 +14,27 @@ The strip shows during activity, attention requests and unread completions; othe
 states use a compact text item. Click the purple strip to acknowledge. Choose a project or one
 observed conversation, or aggregate all conversations in that project.
 
-## Install and enable a project
+## Install for all local projects
 
 ```sh
 ./install.sh
+./install-global-hooks.sh
 ```
 
-Reload VS Code after installing an update. A project with working hooks resumes
-monitoring automatically when enabled.
+The global installer requires Node.js 18 or newer. It adds eight Codex Activity
+hooks to `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json` by default), alongside
+existing entries. Reload VS Code, review the **Codex Activity (global)** entries in
+**Codex settings → Hooks**, and start a new chat. The CLI and VS Code can share the
+installation when they use the same `CODEX_HOME`.
 
-For a new project, click **Codex: set up project** in the status bar or run
+The extension receives activity for all trusted local workspace folders and shows
+the selected project or conversation. Two windows on the same folder can select
+different conversations. Global hooks take precedence when both installations are
+present, with project hooks available as a fallback.
+
+## Install for one project
+
+Click **Codex: set up project** in the status bar or run
 **Codex Activity: Set Up Project**. Review the files and confirm for that project.
 Setup requires a standalone Node.js 18+ installation. It detects common locations
 or uses the absolute path in `codexActivity.nodePath`.
@@ -96,7 +107,7 @@ for artifact ownership and lifecycle details.
 
 | Setting                         | Default | Behavior                                                             |
 | ------------------------------- | ------- | -------------------------------------------------------------------- |
-| `codexActivity.enabled`         | `true`  | Listen only in projects with an installed integration                |
+| `codexActivity.enabled`         | `true`  | Listen in workspaces with user or project hooks                      |
 | `codexActivity.autoAcknowledge` | `false` | Optionally clear unread outcomes when returning to this window       |
 | `codexActivity.nodePath`        | empty   | Detect Node, or choose an absolute standalone runtime path for setup |
 | `codexActivity.beaconWidth`     | `24`    | Strip width in solid block characters (8–48)                         |

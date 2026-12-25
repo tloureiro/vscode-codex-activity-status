@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, spawnSync } = require('node:child_process');
 const { isDeepStrictEqual } = require('node:util');
-const { EVENTS, privateDirectory } = require('./activity-helper');
+const { EVENTS, privateDirectory, projectSpool, hash } = require('./activity-helper');
 const release = require('../package.json').version;
 
 const OWNER = 'tloureiro.codex-activity-status/project-hooks/v1';
@@ -22,7 +22,29 @@ const HOOK_LABELS = {
 const LEGACY_IGNORE = '# Codex Activity (local installation)\n/hooks.json\n/codex-activity/\n';
 const IGNORE = LEGACY_IGNORE + '/.gitignore\n';
 const quote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
-const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
+function hookDefinitions(node, helper, global = false) {
+  const command = `${quote(node)} ${quote(helper)}${global ? ' --global' : ''} >/dev/null 2>&1 || :`;
+  return Object.fromEntries(
+    [...EVENTS].map((event) => [
+      event,
+      [
+        {
+          hooks: [
+            {
+              type: 'command',
+              command,
+              statusMessage: global
+                ? HOOK_LABELS[event].replace(' —', ' (global) —')
+                : HOOK_LABELS[event],
+              async: true,
+              timeout: 1,
+            },
+          ],
+        },
+      ],
+    ]),
+  );
+}
 function read(file) {
   let fd;
   try {
@@ -68,16 +90,39 @@ function newerRelease(candidate, installed) {
 }
 function runtimePath(project, tmp = os.tmpdir()) {
   const parent = path.join(tmp, 'codex-activity-' + process.getuid());
-  return path.join(parent, 'project-' + hash(project).slice(0, 24));
+  return projectSpool(parent, project);
 }
-function runtimeRoot(project, tmp) {
-  const root = runtimePath(project, tmp);
-  const parent = path.dirname(root);
+function createProjectSpool(parent, project) {
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (!privateDirectory(parent)) throw new Error('Unsafe activity storage directory.');
+  const root = projectSpool(parent, project);
   fs.mkdirSync(root, { mode: 0o700, recursive: true });
   if (!privateDirectory(root)) throw new Error('Unsafe project activity storage.');
   return root;
+}
+function runtimeRoot(project, tmp) {
+  return createProjectSpool(path.dirname(runtimePath(project, tmp)), project);
+}
+function withInstallationLock(lock, action, busy) {
+  const fd = fs.openSync(
+    lock,
+    fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    0o600,
+  );
+  try {
+    // macOS lockf locks the inherited open file description until it is closed.
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077)
+      throw new Error('Unsafe hook installation lock.');
+    const result = spawnSync('/usr/bin/lockf', ['-s', '-t', '0', '3'], {
+      stdio: ['ignore', 'ignore', 'ignore', fd],
+    });
+    if (result.status === 75) throw busy;
+    if (result.status !== 0) throw new Error('Could not lock the hook installation.');
+    return action();
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 async function resolveNode(configured = '', installed) {
   const candidates = configured
@@ -308,27 +353,9 @@ class ProjectHooks {
     });
   }
   configuration(node) {
-    const command = `${quote(node)} ${quote(this.helperFile)} >/dev/null 2>&1 || :`;
     const hooks = {
       description: OWNER,
-      hooks: Object.fromEntries(
-        [...EVENTS].map((event) => [
-          event,
-          [
-            {
-              hooks: [
-                {
-                  type: 'command',
-                  command,
-                  statusMessage: HOOK_LABELS[event],
-                  async: true,
-                  timeout: 1,
-                },
-              ],
-            },
-          ],
-        ]),
-      ),
+      hooks: hookDefinitions(node, this.helperFile),
     };
     return JSON.stringify(hooks, null, 2) + '\n';
   }
@@ -344,34 +371,14 @@ class ProjectHooks {
   }
   withLock(action) {
     const root = runtimeRoot(this.project, this.tmp);
-    const lock = path.join(root, 'installation.lock');
-    const fd = fs.openSync(
-      lock,
-      fs.constants.O_CREAT |
-        fs.constants.O_RDWR |
-        fs.constants.O_NOFOLLOW |
-        fs.constants.O_NONBLOCK,
-      0o600,
+    return withInstallationLock(
+      path.join(root, 'installation.lock'),
+      () => action(root),
+      Object.assign(
+        new Error('Another window is changing these project hooks. Review the project again.'),
+        { code: 'PROJECT_HOOKS_BUSY' },
+      ),
     );
-    try {
-      // macOS lockf locks the inherited open file description. Closing it also
-      // releases the lock if the extension host exits during maintenance.
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077)
-        throw new Error('Unsafe project installation lock.');
-      const result = spawnSync('/usr/bin/lockf', ['-s', '-t', '0', '3'], {
-        stdio: ['ignore', 'ignore', 'ignore', fd],
-      });
-      if (result.status === 75)
-        throw Object.assign(
-          new Error('Another window is changing these project hooks. Review the project again.'),
-          { code: 'PROJECT_HOOKS_BUSY' },
-        );
-      if (result.status !== 0) throw new Error('Could not lock the project hook installation.');
-      return action(root);
-    } finally {
-      fs.closeSync(fd);
-    }
   }
   install(plan) {
     return this.withLock((root) => this.writeInstallation(plan, root));
@@ -464,4 +471,15 @@ function executable(file) {
     return false;
   }
 }
-module.exports = { ProjectHooks, resolveNode, runtimeRoot, atomic, IGNORE, hash };
+module.exports = {
+  ProjectHooks,
+  resolveNode,
+  runtimeRoot,
+  createProjectSpool,
+  hookDefinitions,
+  withInstallationLock,
+  atomic,
+  executable,
+  IGNORE,
+  hash,
+};
