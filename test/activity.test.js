@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { setTimeout: wait } = require('node:timers/promises');
 const { ProjectHooks, runtimeRoot, IGNORE, hash } = require('../src/project-hooks');
 const { emit, MAX_INPUT } = require('../src/activity-helper');
 const { ActivityState, STALE_MS } = require('../src/activity-state');
@@ -218,10 +219,25 @@ test('state confirms outcomes, preserves unread state across reload, ignores lat
   state.terminal('session', { type: 'task_complete', turn_id: 'turn' }, 1030);
   state.accept(signal({ event: 'PermissionRequest', at: 2000 }));
   assert.equal(state.summary(2000).state, 'finished');
-  const restored = new ActivityState(state.serialize());
-  assert.equal(restored.summary(2000).unread, 1);
+  assert.equal(state.summary(1030 + STALE_MS).state, 'idle');
+  assert.equal(state.summary(1030 + STALE_MS).unread, 1);
+  const saved = state.serialize();
+  const restored = new ActivityState(saved);
+  assert.deepEqual(restored.summary(2000), {
+    state: 'idle',
+    unread: 1,
+    conversations: 1,
+    connected: false,
+  });
+  assert.deepEqual(restored.serialize(), saved);
+  restored.accept(signal({ turnId: 'new', at: 2010 }));
+  assert.equal(restored.summary(2010).state, 'working');
+  assert.equal(restored.summary(2010 + STALE_MS).state, 'unknown');
+  restored.terminal('session', { type: 'task_complete', turn_id: 'new' }, 2020);
+  assert.equal(restored.summary(2020).state, 'finished');
+  assert.equal(restored.summary(2020).unread, 2);
   restored.acknowledge();
-  assert.equal(new ActivityState(restored.serialize()).summary(2000).unread, 0);
+  assert.equal(new ActivityState(restored.serialize()).summary(2020).unread, 0);
   state.accept(signal({ turnId: 'failed', at: 3000 }));
   state.terminal('session', { type: 'task_complete', turn_id: 'failed', failed: true }, 3010);
   assert.equal(state.summary(3020).state, 'failed');
@@ -229,6 +245,32 @@ test('state confirms outcomes, preserves unread state across reload, ignores lat
   state.accept(signal({ turnId: 'cancelled', at: 4000 }));
   state.terminal('session', { type: 'turn_aborted', turn_id: 'cancelled' }, 4010);
   assert.equal(state.summary(4020).state, 'interrupted');
+});
+
+test('an unread completion cannot mask a newer turn whose signals go quiet', () => {
+  const state = new ActivityState();
+  state.accept(signal());
+  state.terminal('session', { type: 'task_complete', turn_id: 'turn' }, 1010);
+  state.accept(signal({ turnId: 'next', at: 1020 }));
+  assert.equal(state.summary(1020).state, 'working');
+  assert.equal(state.summary(1020 + STALE_MS).state, 'unknown');
+  assert.equal(state.summary(1020 + STALE_MS).unread, 1);
+});
+
+test('a new tool can resume activity after Stop when a model hook is missing', () => {
+  const state = new ActivityState();
+  const tool = { event: 'PreToolUse', toolName: 'request_user_input', toolUseId: 'tool' };
+  state.accept(signal({ ...tool, at: 1000 }));
+  state.accept(signal({ event: 'Stop', at: 1010 }));
+  state.accept(signal({ ...tool, at: 1020 }));
+  assert.equal(state.summary(1020).state, 'checking');
+  state.accept(signal({ ...tool, toolUseId: 'new-tool', at: 1030 }));
+  assert.equal(state.summary(1030).state, 'attention');
+  state.accept(signal({ ...tool, event: 'PostToolUse', toolUseId: 'new-tool', at: 1040 }));
+  assert.equal(state.summary(1040).state, 'working');
+  state.accept(signal({ event: 'Interrupt', at: 1050 }));
+  state.accept(signal({ ...tool, toolUseId: 'late-tool', at: 1060 }));
+  assert.equal(state.summary(1060).state, 'checking');
 });
 
 test('late tool-start delivery cannot recreate a resolved question signal', () => {
@@ -307,6 +349,73 @@ test('receiver confirms outcomes even when hooks arrive late and never retains t
   assert.equal(fs.existsSync(events.receiver), false);
   assert.equal(emit(JSON.stringify(input(project)), config), false);
 });
+
+test(
+  'a project VS Code transcript updates activity when its hooks send nothing',
+  { timeout: 8000 },
+  async (t) => {
+    const { hooks, home, project } = fixture(t);
+    const manifest = hooks.install(hooks.plan(process.execPath));
+    const state = new ActivityState();
+    const date = new Date();
+    const sessionDirectory = path.join(
+      home,
+      'sessions',
+      String(date.getFullYear()),
+      String(date.getMonth() + 1).padStart(2, '0'),
+      String(date.getDate()).padStart(2, '0'),
+    );
+    fs.mkdirSync(sessionDirectory, { recursive: true });
+    const receiver = new ActivityEvents(
+      manifest,
+      (event) => state.accept(event),
+      (...args) => state.terminal(...args),
+      { codexHome: home },
+    );
+    t.after(() => receiver.dispose());
+    receiver.start();
+    const waitForState = async (expected) => {
+      const deadline = Date.now() + 3200;
+      while (state.summary().state !== expected && Date.now() < deadline) await wait(25);
+      assert.equal(state.summary().state, expected);
+    };
+    const record = (type, turnId, at = Date.now()) =>
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: new Date(at).toISOString(),
+        payload: { type, turn_id: turnId },
+      }) + '\n';
+    const write = (id, cwd, source, lines) => {
+      const file = path.join(sessionDirectory, id + '.jsonl');
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ type: 'session_meta', payload: { id, cwd, source } }) + '\n' + lines,
+      );
+      return file;
+    };
+    write('foreign', home, 'vscode', record('task_started', 'foreign'));
+    write('terminal-client', project, 'cli', record('task_started', 'terminal-client'));
+    const transcript = write(
+      'project',
+      project,
+      'vscode',
+      record('task_started', 'previous', receiver.startedAt - 10000) +
+        record('task_complete', 'previous', receiver.startedAt - 9000) +
+        record('task_started', 'current'),
+    );
+    await waitForState('working');
+    assert.deepEqual(state.sessions(), ['project']);
+    assert.equal(state.summary().unread, 0);
+    fs.appendFileSync(transcript, record('task_complete', 'current'));
+    await waitForState('finished');
+    assert.equal(state.summary().unread, 1);
+    assert.equal(state.turns.size, 1);
+    assert.equal(
+      fs.readdirSync(manifest.root).some((name) => name.startsWith('event-')),
+      false,
+    );
+  },
+);
 
 test('webview escapes project names, constrains scripts, and repaints a recreated view', () => {
   const model = {

@@ -122,7 +122,7 @@
         "codexActivity.autoAcknowledge": {
           "type": "boolean",
           "default": false,
-          "description": "Acknowledge unread completions when returning to this window. Off keeps the purple status-bar beacon until you acknowledge it."
+          "description": "Acknowledge unread outcomes when returning to this window."
         },
         "codexActivity.beaconWidth": {
           "type": "integer",

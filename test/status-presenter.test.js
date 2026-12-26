@@ -67,3 +67,24 @@ test('beacon width is bounded and idle or stale signals remain compact', () => {
     assert.equal(item.color, undefined);
   }
 });
+
+test('restored outcomes remain acknowledgeable without presenting a current completion', () => {
+  const item = {};
+  const presenter = new StatusPresenter(item);
+  const model = {
+    enabled: true,
+    project: '/project',
+    health: { code: 'installed' },
+    summary: { connected: false, unread: 1, state: 'idle' },
+  };
+  presenter.update(model);
+  assert.equal(item.text, '$(pulse) Codex: unread outcomes');
+  assert.equal(item.color, undefined);
+  assert.equal(item.command, 'codexActivity.acknowledge');
+
+  model.summary = { connected: true, unread: 1, state: 'unknown' };
+  presenter.update(model);
+  assert.equal(item.text, '$(pulse) Codex: activity unknown');
+  assert.equal(item.command, 'chatgpt.openSidebar');
+  assert.match(item.tooltip, /Unread outcomes: 1/);
+});

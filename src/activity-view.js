@@ -80,6 +80,8 @@ function presentation(model) {
   if (code === 'error' || code === 'conflict') return neutral('Setup needs attention', detail, '!');
   if (code === 'setup' || code === 'update')
     return neutral(code === 'update' ? 'Update project hooks' : 'Set up project', detail);
+  if (model.summary.state === 'idle' && model.summary.unread)
+    return neutral('Unread outcomes', 'Earlier activity has outcomes to review and acknowledge');
   if (!model.summary.connected && !model.summary.unread)
     return neutral(
       'Waiting for activity',

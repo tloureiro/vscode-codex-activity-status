@@ -68,11 +68,15 @@ in the tested failure cases.
 
 Blue signals recent activity. Amber signals an observed permission or question
 request. An unfinished turn becomes unknown after two minutes without fresh
-signals. Purple requires a matching terminal record in the existing Codex
-session file. The time to confirm an outcome depends on Codex writing that record.
+signals. If a hook is missed, a persisted turn start in a VS Code session for
+the project can supply the activity signal. Purple requires a matching terminal
+record in the existing Codex session file. The time to confirm an outcome
+depends on Codex writing that record. After two minutes, the status bar shows
+older completions as **Unread outcomes**.
 A window starts receiving new activity when monitoring begins, so opening or
-reloading a window won't replay earlier spool events. Only confirmed unread
-outcomes persist.
+reloading a window won't replay earlier spool events. Confirmed unread outcomes
+from earlier windows appear as a compact **Unread outcomes** item until
+acknowledged or superseded on the status bar by new activity.
 
 Routing is **project/thread based**. Windows on the same project can see the same
 conversation. Use **Choose Project or Conversation** to pin a conversation in

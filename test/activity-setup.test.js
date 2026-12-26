@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
+const { hash } = require('../src/project-hooks');
 
 for (const initiallyEnabled of [true, false]) {
   test(`setup stays local when initially ${initiallyEnabled ? 'enabled' : 'disabled'}`, async (t) => {
@@ -13,6 +14,12 @@ for (const initiallyEnabled of [true, false]) {
     const extensionPath = path.resolve(__dirname, '..');
     const home = path.join(root, 'codex-home');
     fs.mkdirSync(home);
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    t.after(() => {
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+    });
     const soundConfig = `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/usr/bin/afplay /System/Library/Sounds/Sosumi.aiff"\ntimeout = 3\n\n[[hooks.PermissionRequest]]\n[[hooks.PermissionRequest.hooks]]\ntype = "command"\ncommand = "/usr/bin/afplay /System/Library/Sounds/Ping.aiff"\ntimeout = 3\n\n[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "keep-stop"\n[hooks.state."config.toml:permission_request:0:0"]\ntrusted_hash = "keep-permission"\n`;
     const userConfig = path.join(home, 'config.toml');
     fs.writeFileSync(userConfig, soundConfig);
@@ -137,9 +144,28 @@ for (const initiallyEnabled of [true, false]) {
     const helper = path.join(root, '.codex/codex-activity/observer.js');
     const helperBytes = fs.readFileSync(helper);
     await sandbox.module.exports.deactivate();
+    const activityKey = 'activityState.' + hash(root).slice(0, 24);
+    await context.workspaceState.update(activityKey, [
+      {
+        sessionId: 'earlier-session',
+        turnId: 'earlier-turn',
+        at: Date.now() - 60000,
+        phase: 'finished',
+        terminal: true,
+        unread: true,
+      },
+    ]);
     fs.unlinkSync(helper);
     api = await sandbox.module.exports.activate(context);
     assert.notEqual(api.presentation().title, 'Monitoring off', 'Local enablement survives reload');
+    assert.equal(api.summary().state, 'idle');
+    assert.equal(api.summary().unread, 1);
+    assert.equal(api.beacon().text, '$(pulse) Codex: unread outcomes');
+    assert.equal(api.beacon().color, null);
+    assert.equal(api.beacon().command, 'codexActivity.acknowledge');
+    await commands.get('codexActivity.acknowledge')();
+    assert.equal(api.summary().unread, 0);
+    assert.equal(memory.get(activityKey).length, 0);
     assert.deepEqual(fs.readFileSync(helper), helperBytes);
     assert.equal(prompts.length, 2, 'Reload and helper recovery never show a consent dialog');
     assert.equal(fs.existsSync(path.join(root, '.vscode')), false);

@@ -7,7 +7,7 @@ class StatusPresenter {
   }
   update(model, width = 24) {
     const p = presentation(model);
-    const live = ['working', 'attention', 'checking'].includes(model.summary.state);
+    const openCodex = ['working', 'attention', 'checking', 'unknown'].includes(model.summary.state);
     const active =
       model.enabled &&
       model.health.code === 'installed' &&
@@ -32,7 +32,7 @@ class StatusPresenter {
     } else if (model.health.code === 'conflict') {
       command = 'codexActivity.manageHooks';
       action = 'Click to manage project hooks.';
-    } else if (live || (!model.summary.connected && !model.summary.unread)) {
+    } else if (openCodex || (!model.summary.connected && !model.summary.unread)) {
       command = 'chatgpt.openSidebar';
       action = 'Click to open Codex.';
     } else if (model.summary.unread > 0) {

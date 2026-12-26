@@ -111,7 +111,8 @@ mid-turn learns about that turn when it receives another signal. A completion
 timestamp before the receiver starts cannot make a late hook create an unread
 completion. Old inspections and acknowledged outcomes are discarded from
 workspace storage. Unread confirmed outcomes persist until acknowledged or
-cleared.
+cleared. After reopening, saved outcomes appear as **Unread outcomes** until
+new activity takes precedence or the user acknowledges them.
 
 `PreModelRequest` supplies another positive activity signal, including a new
 model request after a Stop hook asks Codex to continue. It describes an attempt
@@ -127,10 +128,14 @@ with that name remains. Attention expires independently of other activity.
 Neither hooks nor stored records establish definitive current approval or input
 state. Signals can be delayed, out of order or dropped.
 
-For each observed turn with a transcript path, the reader checks that the
-existing JSONL file is under the active Codex home's `sessions` or
-`archived_sessions`, belongs to the current user and has matching session
-metadata. It opens files read-only and incrementally reads a bounded tail.
+The observer also watches for changes to existing session files. A turn-start
+record can recover a missing hook signal when the file identifies a VS Code
+session in the observed project and the record was written after monitoring
+began. The watch does not replay earlier turns or discover approvals. For both
+hook and file signals, the reader checks that the JSONL file is under the
+active Codex home's `sessions` or `archived_sessions`, belongs to the current
+user and has matching session metadata. It opens files read-only and
+incrementally reads a bounded tail.
 `task_complete` or `turn_complete` confirms success or failure, and
 `turn_aborted` confirms interruption or failure when it carries an error. A
 Stop hook only moves a turn to outcome checking. Unavailable, rewritten or
@@ -141,8 +146,9 @@ A canonical cwd identifies the project. A session ID identifies an observed
 conversation. They do not establish which VS Code window owns the chat.
 Multiple windows can show the same stream, and **Choose Project or
 Conversation** stores the chosen scope in VS Code workspace state. The indicator
-uses the newest unread outcome in the selected scope when there is no recent
-activity. An unconfirmed turn becomes unknown after two minutes of inactivity.
+uses the newest unread outcome observed in this window when there is no newer
+activity in the selected scope. After two minutes, a completion becomes a
+compact **Unread outcomes** notice and an unconfirmed turn becomes unknown.
 
 ## Upstream check
 

@@ -12,6 +12,8 @@ const OUTCOME_WAIT_MS = 30 * 60 * 1000;
 const BATCH = 128;
 const CHUNK = 256 * 1024;
 const MAX_LINE = 2 * CHUNK;
+const SESSION_SCAN_LIMIT = 512;
+const SESSION_STAT_LIMIT = 24;
 const EVENT_NAME = /^event-([0-9]+)-[a-f0-9-]+\.json$/;
 const RECEIVER_NAME = /^receiver-[a-f0-9-]+\.json$/;
 const RECEIVER_TEMP = /^receiver-[a-f0-9-]+\.json\.[a-f0-9-]+\.tmp$/;
@@ -36,6 +38,7 @@ class ActivityEvents {
     this.receiver = path.join(this.root, 'receiver-' + crypto.randomUUID() + '.json');
     this.seen = new Map();
     this.transcripts = new Map();
+    this.sessionsScannedAt = 0;
     this.startedAt = Date.now();
     this.closed = false;
   }
@@ -52,6 +55,72 @@ class ActivityEvents {
     }
     this.scan();
     return this;
+  }
+  watchSessions(now) {
+    if (this.sessionWatcher || now < (this.sessionWatchRetryAt || 0)) return;
+    this.sessionWatchRetryAt = now + 5000;
+    const directory = this.folders[0];
+    try {
+      const watcher = fs.watch(directory, { persistent: false, recursive: true }, (_type, name) => {
+        if (this.closed || !name?.endsWith('.jsonl')) return;
+        const file = path.resolve(directory, name);
+        if (!contained(directory, file)) return;
+        if (this.noteTranscriptChange(file, Date.now())) this.wake();
+      });
+      watcher.on('error', () => {
+        watcher.close();
+        this.sessionWatcher = null;
+      });
+      this.sessionWatcher = watcher;
+    } catch {
+      // Codex may not have created its sessions directory yet.
+    }
+  }
+  noteTranscriptChange(file, at) {
+    if (this.closed) return false;
+    const cursor = this.transcript(file);
+    if (!cursor) return false;
+    cursor.changed = true;
+    cursor.lastEvent = at;
+    return true;
+  }
+  async scanRecentSessions(now) {
+    if (now - this.sessionsScannedAt < (this.sessionWatcher ? 5000 : 1000)) return;
+    const since = this.sessionsScannedAt || this.startedAt;
+    this.sessionsScannedAt = now;
+    const date = new Date(now);
+    const home = await fsp.realpath(this.home).catch(() => null);
+    if (!home) return;
+    const sessions = path.join(home, 'sessions');
+    for (let day = 0; day < 2 && !this.closed; day++, date.setDate(date.getDate() - 1)) {
+      const relative = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+        .map((part) => String(part).padStart(2, '0'))
+        .join(path.sep);
+      const directory = path.join(this.folders[0], relative);
+      try {
+        const real = await fsp.realpath(directory);
+        if (!contained(sessions, real)) continue;
+        const names = [];
+        const entries = await fsp.opendir(real);
+        let inspected = 0;
+        for await (const entry of entries) {
+          if (++inspected > SESSION_SCAN_LIMIT || this.closed) break;
+          if (entry.isFile() && entry.name.endsWith('.jsonl')) names.push(entry.name);
+        }
+        await Promise.all(
+          names
+            .sort()
+            .slice(-SESSION_STAT_LIMIT)
+            .map(async (name) => {
+              const file = path.join(directory, name);
+              const stat = await fsp.lstat(file).catch(() => null);
+              if (stat?.isFile() && stat.mtimeMs >= since) this.noteTranscriptChange(file, now);
+            }),
+        );
+      } catch {
+        // There may be no sessions for a day.
+      }
+    }
   }
   wake() {
     if (this.closed || this.changed) return;
@@ -78,6 +147,7 @@ class ActivityEvents {
     try {
       this.lease();
       const now = Date.now();
+      if (this.running) this.watchSessions(now);
       const names = await fsp.readdir(this.root);
       const candidates = names
         .map((name) => ({ name, at: Number(EVENT_NAME.exec(name)?.[1]) }))
@@ -95,20 +165,24 @@ class ActivityEvents {
           this.trackTranscript(event);
         }
       }
+      if (this.running) await this.scanRecentSessions(now);
       // Use bounded, round-robin cursor work when several chats have outstanding turns.
       let reads = 0;
       for (const [file, cursor] of [...this.transcripts]) {
         if (this.closed) return;
+        if (this.transcripts.get(file) !== cursor) continue;
         for (const [id, at] of cursor.pending)
           if (now - at >= OUTCOME_WAIT_MS) cursor.pending.delete(id);
-        if (!cursor.pending.size && now - cursor.lastEvent >= RETAIN_MS)
-          this.transcripts.delete(file);
-        if (!cursor.pending.size) continue;
+        if (!cursor.pending.size && !cursor.changed) {
+          if (now - cursor.lastEvent >= RETAIN_MS) this.transcripts.delete(file);
+          continue;
+        }
         pending = true;
         if (reads++ >= 4) continue;
         this.transcripts.delete(file);
         this.transcripts.set(file, cursor);
-        await this.readTranscript(file, cursor);
+        cursor.changed = false;
+        if (await this.readTranscript(file, cursor)) cursor.changed = true;
         for (const [turnId, terminal] of cursor.terminals) {
           if (this.closed) return;
           if (cursor.pending.delete(turnId))
@@ -119,7 +193,7 @@ class ActivityEvents {
               terminal.at >= this.startedAt,
             );
         }
-        if (!cursor.pending.size && cursor.remainder?.length) {
+        if (!cursor.pending.size && !cursor.changed && cursor.remainder?.length) {
           cursor.offset -= cursor.remainder.length;
           cursor.remainder = Buffer.alloc(0);
         }
@@ -174,20 +248,27 @@ class ActivityEvents {
     if (typeof event.transcriptPath !== 'string' || !path.isAbsolute(event.transcriptPath)) return;
     const file = path.resolve(event.transcriptPath);
     if (!file.endsWith('.jsonl') || !this.folders.some((folder) => contained(folder, file))) return;
-    if (!this.transcripts.has(file)) {
-      if (this.transcripts.size >= 64)
-        this.transcripts.delete(this.transcripts.keys().next().value);
-      this.transcripts.set(file, {
-        sessionId: event.sessionId,
-        pending: new Map(),
-        terminals: new Map(),
-      });
+    const cursor = this.transcript(file, event.sessionId);
+    if (!cursor.sessionId) {
+      cursor.sessionId = event.sessionId;
+      cursor.identity = null;
     }
-    const cursor = this.transcripts.get(file);
     if (cursor.sessionId !== event.sessionId) return;
     cursor.lastEvent = Math.max(event.at, cursor.lastEvent || 0);
     if (event.turnId) cursor.pending.set(event.turnId, event.at);
     if (cursor.pending.size > BATCH) cursor.pending.delete(cursor.pending.keys().next().value);
+  }
+  transcript(file, sessionId = null) {
+    const existing = this.transcripts.get(file);
+    if (existing) return existing;
+    if (this.transcripts.size >= 64) {
+      const idle = [...this.transcripts].find(([, cursor]) => !cursor.pending.size)?.[0];
+      if (!idle && !sessionId) return null;
+      this.transcripts.delete(idle ?? this.transcripts.keys().next().value);
+    }
+    const cursor = { sessionId, pending: new Map(), terminals: new Map() };
+    this.transcripts.set(file, cursor);
+    return cursor;
   }
   async readTranscript(file, cursor) {
     let handle;
@@ -210,19 +291,32 @@ class ActivityEvents {
         const end = header.subarray(0, bytesRead).indexOf(10);
         if (end < 0) return;
         const meta = JSON.parse(header.subarray(0, end).toString('utf8'));
+        const sessionId = meta.payload?.session_id || meta.payload?.id;
         if (
           meta.type !== 'session_meta' ||
-          (meta.payload?.session_id || meta.payload?.id) !== cursor.sessionId
+          !identifier(sessionId) ||
+          (cursor.sessionId && cursor.sessionId !== sessionId)
         )
           return;
+        const cwd = meta.payload.cwd;
+        const workspace =
+          meta.payload.source === 'vscode' && typeof cwd === 'string' && path.isAbsolute(cwd)
+            ? await fsp.realpath(cwd).catch(() => null)
+            : null;
+        cursor.projectSession = Boolean(
+          workspace && (workspace === this.project || contained(this.project, workspace)),
+        );
+        cursor.identity = identity;
+        if (!cursor.sessionId && !cursor.projectSession) return;
+        cursor.sessionId = sessionId;
         cursor.offset = Math.max(end + 1, stat.size - MAX_LINE);
         cursor.remainder = Buffer.alloc(0);
         const previous = Buffer.alloc(1);
         await handle.read(previous, 0, 1, cursor.offset - 1);
         cursor.skipLine = previous[0] !== 10;
-        cursor.identity = identity;
         cursor.terminals.clear();
       }
+      if (!cursor.sessionId) return;
       const bytes = Math.min(CHUNK, stat.size - cursor.offset);
       if (!bytes) return;
       const buffer = Buffer.alloc(bytes);
@@ -232,7 +326,7 @@ class ActivityEvents {
       let start = 0;
       for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
         if (!cursor.skipLine && end - start <= MAX_LINE)
-          this.readTerminal(data.subarray(start, end), cursor);
+          this.readRecord(data.subarray(start, end), cursor);
         cursor.skipLine = false;
         start = end + 1;
       }
@@ -241,24 +335,37 @@ class ActivityEvents {
         cursor.remainder = Buffer.alloc(0);
         cursor.skipLine = true;
       }
+      return cursor.offset < stat.size;
     } catch {
       // Session files can be delayed, moved, truncated or unavailable.
     } finally {
       await handle?.close();
     }
   }
-  readTerminal(line, cursor) {
+  readRecord(line, cursor) {
     try {
       const record = JSON.parse(line.toString('utf8'));
       const payload = record.payload;
-      if (
-        record.type !== 'event_msg' ||
-        !['task_complete', 'turn_complete', 'turn_aborted'].includes(payload?.type)
-      )
-        return;
+      if (this.closed || record.type !== 'event_msg' || !payload) return;
       const turnId = payload.turn_id || payload.root_turn_id;
       const at = Date.parse(record.timestamp);
       if (!identifier(turnId) || !Number.isFinite(at)) return;
+      if (payload.type === 'task_started' || payload.type === 'turn_started') {
+        if (
+          cursor.projectSession &&
+          at >= this.startedAt &&
+          at <= Date.now() + 5000 &&
+          !cursor.pending.has(turnId) &&
+          !cursor.terminals.has(turnId)
+        ) {
+          cursor.pending.set(turnId, at);
+          if (cursor.pending.size > BATCH)
+            cursor.pending.delete(cursor.pending.keys().next().value);
+          this.onEvent({ event: 'TranscriptTurnStarted', sessionId: cursor.sessionId, turnId, at });
+        }
+        return;
+      }
+      if (!['task_complete', 'turn_complete', 'turn_aborted'].includes(payload.type)) return;
       cursor.terminals.set(turnId, {
         payload: { type: payload.type, turn_id: turnId, failed: Boolean(payload.error) },
         at,
@@ -297,6 +404,7 @@ class ActivityEvents {
     this.closed = true;
     clearTimeout(this.timer);
     this.watcher?.close();
+    this.sessionWatcher?.close();
     try {
       fs.unlinkSync(this.receiver);
     } catch {
