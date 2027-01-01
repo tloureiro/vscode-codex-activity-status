@@ -88,3 +88,100 @@ test('restored outcomes remain acknowledgeable without presenting a current comp
   assert.equal(item.command, 'chatgpt.openSidebar');
   assert.match(item.tooltip, /Unread outcomes: 1/);
 });
+
+test('window title follows the beacon automatically and clears when inactive', async () => {
+  const { createTitlePublisher } = require('../src/status-presenter');
+  const calls = [];
+  const publish = createTitlePublisher(
+    { executeCommand: (...args) => calls.push(args) },
+    assert.fail,
+  );
+  const template = require('../package.json').contributes.configurationDefaults['window.title'];
+  assert.ok(
+    template.startsWith('${codexEditorIcon}${activeEditorShort}${separator}${codexWorkspaceIcon}'),
+  );
+  assert.ok(template.includes('${rootName}'));
+  assert.ok(template.endsWith('${separator}${codexActivityStatus}'));
+  const presenter = new StatusPresenter({}, publish);
+  const model = {
+    enabled: true,
+    health: { code: 'installed' },
+    project: '/project',
+    summary: { connected: true, state: 'working', unread: 0 },
+  };
+  presenter.update(model);
+  await publish('working');
+  assert.deepEqual(calls.splice(0), [
+    ['registerWindowTitleVariable', 'codexActivityIcon', 'codexActivityIcon'],
+    ['registerWindowTitleVariable', 'codexActivityStatus', 'codexActivityStatus'],
+    ['registerWindowTitleVariable', 'codexEditorIcon', 'codexEditorIcon'],
+    ['registerWindowTitleVariable', 'codexWorkspaceIcon', 'codexWorkspaceIcon'],
+    ['setContext', 'codexActivityIcon', '🔵 '],
+    ['setContext', 'codexActivityStatus', 'Working'],
+    ['setContext', 'codexEditorIcon', ''],
+    ['setContext', 'codexWorkspaceIcon', '🔵 '],
+  ]);
+  await publish('working', true);
+  assert.deepEqual(calls.splice(0).slice(-2), [
+    ['setContext', 'codexEditorIcon', '🔵 '],
+    ['setContext', 'codexWorkspaceIcon', ''],
+  ]);
+  for (const [state, icon, label] of [
+    ['attention', '🟠 ', 'Needs attention'],
+    ['finished', '🟣 ', 'Finished'],
+    [null, '', ''],
+    ['failed', '🔴 ', 'Failed'],
+    ['idle', '', ''],
+  ]) {
+    model.summary.state = state || 'checking';
+    presenter.update(model);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls.splice(0), [
+      ['setContext', 'codexActivityIcon', icon],
+      ['setContext', 'codexActivityStatus', label],
+      ['setContext', 'codexEditorIcon', ''],
+      ['setContext', 'codexWorkspaceIcon', icon],
+    ]);
+  }
+});
+
+test('unavailable title command leaves the status bar operational', async () => {
+  const { createTitlePublisher } = require('../src/status-presenter');
+  const errors = [];
+  const publish = createTitlePublisher(
+    {
+      executeCommand: async () => {
+        throw new Error('unsupported');
+      },
+    },
+    (error) => errors.push(error.message),
+  );
+  await publish('working');
+  assert.deepEqual(errors, ['unsupported']);
+});
+
+test('a failed title clear is retried on the next idle refresh', async () => {
+  const { createTitlePublisher } = require('../src/status-presenter');
+  let label;
+  let fail = true;
+  const errors = [];
+  const publish = createTitlePublisher(
+    {
+      async executeCommand(command, name, value) {
+        if (command !== 'setContext' || name !== 'codexActivityStatus') return;
+        if (fail && value === '') {
+          fail = false;
+          throw new Error('temporary failure');
+        }
+        label = value;
+      },
+    },
+    (error) => errors.push(error.message),
+  );
+  await publish('working');
+  await publish(null);
+  assert.equal(label, 'Working');
+  await publish(null);
+  assert.equal(label, '');
+  assert.deepEqual(errors, ['temporary failure']);
+});

@@ -79,6 +79,28 @@ async function main() {
     );
   }
   const server = http.createServer((req, res) => {
+    if (req.url === '/title') {
+      require('node:child_process').execFile(
+        '/Applications/Visual Studio Code.app/Contents/MacOS/Code',
+        [
+          '--status',
+          '--user-data-dir=' + path.join(root, 'user'),
+          '--extensions-dir=' + path.join(root, 'extensions'),
+        ],
+        {
+          timeout: 10000,
+          env: { HOME: root, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, CODEX_HOME: home },
+        },
+        (error, stdout) => {
+          const title = stdout
+            .split('\n')
+            .find((line) => line.includes('Window (') && line.includes('project'));
+          if (error || !title) res.writeHead(500).end(error?.message || 'Missing test window');
+          else res.end(title.trim());
+        },
+      );
+      return;
+    }
     if (req.url.startsWith('/control/')) {
       mode = req.url.slice('/control/'.length);
       if (mode === 'normal') {

@@ -11,13 +11,13 @@ const { emit, MAX_INPUT } = require('../src/activity-helper');
 const { ActivityState, STALE_MS } = require('../src/activity-state');
 const { ActivityEvents } = require('../src/activity-events');
 const { html, presentation, ActivityView } = require('../src/activity-view');
-function fixture(t) {
+function fixture(t, release) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-activity-test-')));
   const project = path.join(root, "project's space");
   const home = path.join(root, 'codex-home');
   fs.mkdirSync(project);
   fs.mkdirSync(home);
-  const hooks = new ProjectHooks(project, path.resolve(__dirname, '..'), { tmp: root });
+  const hooks = new ProjectHooks(project, path.resolve(__dirname, '..'), { tmp: root, release });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return { root, project, home, hooks };
 }
@@ -735,7 +735,7 @@ test('background maintenance preserves removed registrations, local edits, and r
 });
 
 test('an approved newer helper replaces only its owned files and older releases cannot replace it', (t) => {
-  const { hooks, project, root } = fixture(t);
+  const { hooks, project, root } = fixture(t, '0.5.2');
   const oldManifest = hooks.install(hooks.plan(process.execPath));
   const old = hooks.snapshot();
   const extension = path.join(root, 'next-build');
@@ -764,7 +764,7 @@ test('an approved newer helper replaces only its owned files and older releases 
 });
 
 test('background updates resume an interrupted helper change under the project lock', (t) => {
-  const { hooks, root, project } = fixture(t);
+  const { hooks, root, project } = fixture(t, '0.5.2');
   const installed = hooks.install(hooks.plan(process.execPath, { maintainHelper: true }));
   const extension = path.join(root, 'new-build');
   fs.mkdirSync(path.join(extension, 'src'), { recursive: true });

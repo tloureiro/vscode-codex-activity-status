@@ -64,6 +64,11 @@ for (const initiallyEnabled of [true, false]) {
         createStatusBarItem: () => ({ ...disposable, show() {} }),
         registerWebviewViewProvider: () => disposable,
         onDidChangeWindowState: () => disposable,
+        tabGroups: {
+          activeTabGroup: { activeTab: undefined },
+          onDidChangeTabs: () => disposable,
+          onDidChangeTabGroups: () => disposable,
+        },
         showWarningMessage: async (...args) => {
           prompts.push(args);
           return choice;

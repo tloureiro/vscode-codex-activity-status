@@ -10,6 +10,14 @@ async function run() {
   const result = { vscode: vscode.version, role, states: [] };
   const extension = vscode.extensions.getExtension('tloureiro.codex-activity-status');
   const api = await extension.activate();
+  // Switch Window and --status both read BrowserWindow.getTitle().
+  async function checkTitle(icon, label, first = 'project') {
+    const response = await fetch(url + '/title');
+    const title = await response.text();
+    assert.ok(response.ok, title);
+    assert.ok(title.includes(icon + ' ' + first) && title.includes(label), title);
+    (result.titles ??= []).push(title.trim());
+  }
   async function until(check, label) {
     const deadline = Date.now() + 45000;
     while (Date.now() < deadline) {
@@ -30,6 +38,11 @@ async function run() {
   const marked = (name) => fs.existsSync(path.join(root, name));
   try {
     assert.equal(api.setupStatus().code, 'installed');
+    assert.equal(
+      vscode.workspace.getConfiguration('window').get('title'),
+      extension.packageJSON.contributes.configurationDefaults['window.title'],
+    );
+    assert.ok((await vscode.commands.getCommands()).includes('registerWindowTitleVariable'));
     assert.equal(api.panelVisible(), false, 'Large panel stays closed by default');
     const codex = path.join(root, 'project/.codex');
     const helper = path.join(codex, 'codex-activity/observer.js');
@@ -89,6 +102,10 @@ async function run() {
       'model-request lifecycle hook',
     );
     result.modelRequestHook = true;
+    await checkTitle('🔵', 'Working');
+    await vscode.window.showTextDocument(vscode.Uri.file(path.join(root, 'project/example.txt')));
+    await checkTitle('🔵', 'Working', 'example.txt');
+    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     await fetch(url + '/control/normal');
     await until(
       () => api.summary().state === 'finished' && api.beacon().color === '#8453d6',
@@ -100,6 +117,7 @@ async function run() {
     result.states.push('finished');
     await until(() => fs.existsSync(path.join(root, 'global-Stop')), 'global completion hook');
     result.globalCompletionHook = true;
+    await checkTitle('🟣', 'Finished');
     await vscode.commands.executeCommand('codexActivity.acknowledge');
     assert.equal(api.summary().unread, 0);
     mark('first-acknowledged');

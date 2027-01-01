@@ -14,6 +14,24 @@ The strip shows during activity, attention requests and unread completions; othe
 states use a compact text item. Click the purple strip to acknowledge. Choose a project or one
 observed conversation, or aggregate all conversations in that project.
 
+## Window switcher
+
+The window title automatically follows the colored strip. **Switch Window**
+shows 🔵 Working, 🟠 Needs attention, 🟣 Finished or 🔴 Failed alongside the
+usual macOS editor and workspace information. VS Code adds **Current Window**.
+The icon and label disappear when the strip clears.
+
+After upgrading, run **Developer: Reload Window** in each window you want
+to monitor, or quit and reopen VS Code. **Switch Window** reads the titles
+when it opens. Close and reopen the picker to see later changes.
+
+The extension contributes a default title without writing settings. An explicit
+user or workspace `window.title` takes precedence. Custom templates can use
+`${codexActivityIcon}` before a fixed label and `${separator}${codexActivityStatus}` at the end.
+For an optional editor name, use the default prefix
+`${codexEditorIcon}${activeEditorShort}${separator}${codexWorkspaceIcon}${rootName}`.
+This puts the dot directly before the file or project name.
+
 ## Install for all local projects
 
 ```sh

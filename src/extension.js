@@ -8,7 +8,7 @@ const { projectSpool } = require('./activity-helper');
 const { ActivityState } = require('./activity-state');
 const { ActivityEvents } = require('./activity-events');
 const { ActivityView, presentation } = require('./activity-view');
-const { StatusPresenter } = require('./status-presenter');
+const { StatusPresenter, createTitlePublisher } = require('./status-presenter');
 const { Setup } = require('./setup');
 let controller;
 async function activate(context) {
@@ -26,7 +26,12 @@ async function activate(context) {
   status.name = 'Codex Activity';
   status.show();
   context.subscriptions.push(output, status);
-  const presenter = new StatusPresenter(status);
+  const publishTitle = createTitlePublisher(vscode.commands, (error) =>
+    output.appendLine('Window title unavailable: ' + error.message),
+  );
+  const presenter = new StatusPresenter(status, (state) =>
+    publishTitle(state, Boolean(vscode.window.tabGroups.activeTabGroup.activeTab)),
+  );
   const projects = new Map();
   const savedScope = context.workspaceState.get('activityScope');
   let selectedProject = savedScope?.project ?? context.workspaceState.get('activityProject');
@@ -352,6 +357,8 @@ async function activate(context) {
   for (const [id, action] of Object.entries({ ...commands, ...compatibility }))
     context.subscriptions.push(vscode.commands.registerCommand(id, () => guarded(action)));
   context.subscriptions.push(
+    vscode.window.tabGroups.onDidChangeTabs(render),
+    vscode.window.tabGroups.onDidChangeTabGroups(render),
     vscode.workspace.onDidChangeWorkspaceFolders(refresh),
     vscode.workspace.onDidChangeConfiguration((event) =>
       guarded(async () => {
@@ -380,7 +387,7 @@ async function activate(context) {
       clearTimeout(saveTimer);
       clearInterval(healthTimer);
       for (const project of projects.values()) project.events?.dispose();
-      await save();
+      await Promise.all([save(), publishTitle(null)]);
     },
   };
   context.subscriptions.push(controller);
