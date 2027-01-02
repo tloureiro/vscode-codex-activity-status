@@ -27,10 +27,10 @@ when it opens. Close and reopen the picker to see later changes.
 The extension defaults to a simple hyphen between title segments without writing settings. An explicit
 user or workspace `window.title` takes precedence. Custom templates can use
 `${codexActivityIcon}` before a fixed label and `${separator}${codexActivityStatus}` for the status with its leading hyphen.
-Use `${codexActivityStatus}` for the label alone. The default also supports the optional
-`${windowIdLabel}` prefix from **Id Window**.
+Use `${codexActivityStatus}` for the label alone. The default uses `${windowIdLabel}` for the workspace name.
+**Id Window** replaces that name for the current session.
 For an optional editor name, use the default prefix
-`${codexEditorIcon}${activeEditorShort}${separator}${codexWorkspaceIcon}${rootName}`.
+`${codexEditorIcon}${activeEditorShort}${separator}${codexWorkspaceIcon}${windowIdLabel}`.
 This puts the dot directly before the file or project name.
 
 ## Install for all local projects

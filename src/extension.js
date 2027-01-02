@@ -26,6 +26,28 @@ async function activate(context) {
   status.name = 'Codex Activity';
   status.show();
   context.subscriptions.push(output, status);
+  // Both extensions contribute the same template. Id Window owns this
+  // slot when installed, otherwise supply the workspace name ourselves.
+  if (!vscode.extensions.getExtension('tloureiro.vscode-appearance-hacks')) {
+    const publishWorkspace = async () => {
+      try {
+        await vscode.commands.executeCommand(
+          'registerWindowTitleVariable',
+          'windowIdLabel',
+          'codexWorkspaceName',
+        );
+        await vscode.commands.executeCommand(
+          'setContext',
+          'codexWorkspaceName',
+          vscode.workspace.name,
+        );
+      } catch (error) {
+        output.appendLine('Workspace title unavailable: ' + error.message);
+      }
+    };
+    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(publishWorkspace));
+    await publishWorkspace();
+  }
   const publishTitle = createTitlePublisher(vscode.commands, (error) =>
     output.appendLine('Window title unavailable: ' + error.message),
   );

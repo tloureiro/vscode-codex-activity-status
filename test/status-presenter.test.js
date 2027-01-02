@@ -96,10 +96,9 @@ test('window title follows the beacon automatically and clears when inactive', a
     assert.fail,
   );
   const template = require('../package.json').contributes.configurationDefaults['window.title'];
-  assert.ok(
-    template.startsWith('${windowIdLabel}${separator}${codexEditorIcon}${activeEditorShort}'),
-  );
-  assert.ok(template.includes('${rootName}'));
+  assert.ok(template.startsWith('${codexEditorIcon}${activeEditorShort}'));
+  assert.ok(template.includes('${codexWorkspaceIcon}${windowIdLabel}'));
+  assert.ok(!template.includes('${rootName}'));
   assert.ok(template.endsWith('${profileName}${separator}${codexActivityStatus}'));
   assert.equal(
     require('../package.json').contributes.configurationDefaults['window.titleSeparator'],
