@@ -20,7 +20,6 @@ test('activity beacon uses only its own text and foreground with accessible labe
   };
   for (const [state, color] of [
     ['working', '#2864e8'],
-    ['attention', '#edb537'],
     ['finished', '#8453d6'],
     ['failed', '#a13e4b'],
   ]) {
@@ -98,10 +97,14 @@ test('window title follows the beacon automatically and clears when inactive', a
   );
   const template = require('../package.json').contributes.configurationDefaults['window.title'];
   assert.ok(
-    template.startsWith('${codexEditorIcon}${activeEditorShort}${separator}${codexWorkspaceIcon}'),
+    template.startsWith('${windowIdLabel}${separator}${codexEditorIcon}${activeEditorShort}'),
   );
   assert.ok(template.includes('${rootName}'));
-  assert.ok(template.endsWith('${separator}${codexActivityStatus}'));
+  assert.ok(template.endsWith('${profileName}${separator}${codexActivityStatus}'));
+  assert.equal(
+    require('../package.json').contributes.configurationDefaults['window.titleSeparator'],
+    ' - ',
+  );
   const presenter = new StatusPresenter({}, publish);
   const model = {
     enabled: true,
@@ -117,7 +120,7 @@ test('window title follows the beacon automatically and clears when inactive', a
     ['registerWindowTitleVariable', 'codexEditorIcon', 'codexEditorIcon'],
     ['registerWindowTitleVariable', 'codexWorkspaceIcon', 'codexWorkspaceIcon'],
     ['setContext', 'codexActivityIcon', '🔵 '],
-    ['setContext', 'codexActivityStatus', 'Working'],
+    ['setContext', 'codexActivityStatus', 'working'],
     ['setContext', 'codexEditorIcon', ''],
     ['setContext', 'codexWorkspaceIcon', '🔵 '],
   ]);
@@ -127,7 +130,6 @@ test('window title follows the beacon automatically and clears when inactive', a
     ['setContext', 'codexWorkspaceIcon', ''],
   ]);
   for (const [state, icon, label] of [
-    ['attention', '🟠 ', 'Needs attention'],
     ['finished', '🟣 ', 'Finished'],
     [null, '', ''],
     ['failed', '🔴 ', 'Failed'],
@@ -180,7 +182,7 @@ test('a failed title clear is retried on the next idle refresh', async () => {
   );
   await publish('working');
   await publish(null);
-  assert.equal(label, 'Working');
+  assert.equal(label, 'working');
   await publish(null);
   assert.equal(label, '');
   assert.deepEqual(errors, ['temporary failure']);

@@ -82,7 +82,7 @@ test('global installer appends eight reviewed definitions while preserving exist
   assert.equal(globalHookStatus(home), null);
 });
 
-test('global helper routes real hook commands to multiple projects and windows with live receivers', async (t) => {
+test('global hooks reach both windows on the exact session folder and skip its parent', async (t) => {
   const { root, home, run, read } = fixture(t);
   const installed = run();
   assert.equal(installed.status, 0, installed.stderr);
@@ -97,9 +97,17 @@ test('global helper routes real hook commands to multiple projects and windows w
   const sessions = path.join(home, 'sessions');
   fs.mkdirSync(sessions);
   const transcript = path.join(sessions, 'session.jsonl');
+  const other = path.join(sessions, 'other.jsonl');
   const record = (type, payload) =>
     JSON.stringify({ type, payload, timestamp: new Date().toISOString() }) + '\n';
-  fs.writeFileSync(transcript, record('session_meta', { id: 'session-one' }));
+  fs.writeFileSync(
+    transcript,
+    record('session_meta', { id: 'session-one', cwd: nested, source: 'vscode' }),
+  );
+  fs.writeFileSync(
+    other,
+    record('session_meta', { id: 'session-two', cwd: second, source: 'vscode' }),
+  );
 
   const receivers = [];
   t.after(() => receivers.forEach(({ receiver }) => receiver.dispose()));
@@ -115,7 +123,7 @@ test('global helper routes real hook commands to multiple projects and windows w
     ).start();
     receivers.push({ receiver, events, outcomes });
   };
-  [first, first, nested, second, closed].forEach(receive);
+  [nested, nested, second, first, closed].forEach(receive);
   receivers.at(-1).receiver.dispose();
 
   const command = read().hooks.UserPromptSubmit[0].hooks[0].command;
@@ -136,24 +144,25 @@ test('global helper routes real hook commands to multiple projects and windows w
     assert.equal(result.stderr, '');
   }
   hook(nested, 'session-one', transcript);
-  hook(second, 'session-two');
+  hook(second, 'session-two', other);
   hook(closed, 'session-closed');
   fs.appendFileSync(transcript, record('event_msg', { type: 'task_complete', turn_id: 'turn' }));
   const cutoff = Date.now() + 3000;
   while (
-    receivers.slice(0, 4).some(({ events }) => !events.length) ||
-    receivers.slice(0, 3).some(({ outcomes }) => !outcomes.length)
+    receivers.slice(0, 3).some(({ events }) => !events.length) ||
+    receivers.slice(0, 2).some(({ outcomes }) => !outcomes.length) ||
+    !receivers[3].receiver.seen.size
   ) {
     if (Date.now() >= cutoff) assert.fail('Timed out waiting for global activity.');
     await delay(25);
   }
   assert.deepEqual(
     receivers.map(({ events }) => events),
-    [['session-one'], ['session-one'], ['session-one'], ['session-two'], []],
+    [['session-one'], ['session-one'], ['session-two'], [], []],
   );
   assert.deepEqual(
     receivers.map(({ outcomes }) => outcomes),
-    [['session-one'], ['session-one'], ['session-one'], [], []],
+    [['session-one'], ['session-one'], [], [], []],
   );
   assert.deepEqual(fs.readdirSync(receivers.at(-1).receiver.root), []);
   const spool = receivers[0].receiver.root;

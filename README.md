@@ -5,19 +5,18 @@ local macOS VS Code. It uses solid block characters and foreground color in this
 extension's own item, with no extra editor-height cost. It does not recolor chrome
 backgrounds, write theme settings, patch VS Code, or intercept Codex's execution.
 
-- **Blue — Working:** a prompt, model request or tool activity signal was observed.
-- **Amber — Attention requested:** an approval or question signal was observed.
-- **Purple — Finished:** an existing session record confirmed turn completion.
-- Failed, interrupted, stale and unconfirmed outcomes have separate presentations.
+- **Blue — Working** means a VS Code turn in this project has recent activity.
+- **Purple — Finished** means the session record confirms that turn completed.
+- **Red — Failed** means the session record reports an error.
 
-The strip shows during activity, attention requests and unread completions; other
-states use a compact text item. Click the purple strip to acknowledge. Choose a project or one
-observed conversation, or aggregate all conversations in that project.
+Click a purple or red strip to acknowledge the outcome. Interrupted, stale and
+unconfirmed turns use compact text. Approvals and questions stay in Codex.
+The extension leaves your approval settings alone.
 
 ## Window switcher
 
 The window title automatically follows the colored strip. **Switch Window**
-shows 🔵 Working, 🟠 Needs attention, 🟣 Finished or 🔴 Failed alongside the
+shows 🔵 project - working, 🟣 Finished or 🔴 Failed alongside the
 usual macOS editor and workspace information. VS Code adds **Current Window**.
 The icon and label disappear when the strip clears.
 
@@ -25,9 +24,11 @@ After upgrading, run **Developer: Reload Window** in each window you want
 to monitor, or quit and reopen VS Code. **Switch Window** reads the titles
 when it opens. Close and reopen the picker to see later changes.
 
-The extension contributes a default title without writing settings. An explicit
+The extension defaults to a simple hyphen between title segments without writing settings. An explicit
 user or workspace `window.title` takes precedence. Custom templates can use
-`${codexActivityIcon}` before a fixed label and `${separator}${codexActivityStatus}` at the end.
+`${codexActivityIcon}` before a fixed label and `${separator}${codexActivityStatus}` for the status with its leading hyphen.
+Use `${codexActivityStatus}` for the label alone. The default also supports the optional
+`${windowIdLabel}` prefix from **Id Window**.
 For an optional editor name, use the default prefix
 `${codexEditorIcon}${activeEditorShort}${separator}${codexWorkspaceIcon}${rootName}`.
 This puts the dot directly before the file or project name.
@@ -42,8 +43,8 @@ This puts the dot directly before the file or project name.
 The global installer requires Node.js 18 or newer. It adds eight Codex Activity
 hooks to `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json` by default), alongside
 existing entries. Reload VS Code, review the **Codex Activity (global)** entries in
-**Codex settings → Hooks**, and start a new chat. The CLI and VS Code can share the
-installation when they use the same `CODEX_HOME`.
+**Codex settings → Hooks**, and start a new chat. The CLI and VS Code can share a
+`CODEX_HOME`. The indicator ignores sessions marked as CLI activity.
 
 The extension receives activity for all trusted local workspace folders and shows
 the selected project or conversation. Two windows on the same folder can select
@@ -84,13 +85,16 @@ with polling as a fallback. The helper returns a neutral exit and sends nothing
 to Codex. A missing, unavailable or hung helper leaves Codex able to continue
 in the tested failure cases.
 
-Blue signals recent activity. Amber signals an observed permission or question
-request. An unfinished turn becomes unknown after two minutes without fresh
-signals. If a hook is missed, a persisted turn start in a VS Code session for
-the project can supply the activity signal. Purple requires a matching terminal
-record in the existing Codex session file. The time to confirm an outcome
-depends on Codex writing that record. After two minutes, the status bar shows
-older completions as **Unread outcomes**.
+The receiver checks the session file for a VS Code source and an exact match
+between the session's recorded folder and the selected project. A prompt, model
+request or recorded turn start can turn the strip blue. Running a tool in a
+different project cannot light up that project's window. Missing or delayed
+session metadata can delay or suppress the indicator.
+
+An unfinished turn becomes unknown after two minutes without fresh signals.
+Purple requires a matching terminal record in the existing Codex session file.
+The time to confirm an outcome depends on Codex writing that record. After two
+minutes, the status bar shows older completions as **Unread outcomes**.
 A window starts receiving new activity when monitoring begins, so opening or
 reloading a window won't replay earlier spool events. Confirmed unread outcomes
 from earlier windows appear as a compact **Unread outcomes** item until

@@ -76,8 +76,10 @@ in one workspace without changing the other. The first window also checks the
 model request hook, distinct failed outcome, global Stop and PermissionRequest
 handlers, concurrent exact helper recovery, paused maintenance while disabled,
 recovery on re-enable, unchanged Codex hook trust, and the optional panel.
-The final synthetic approval stays unanswered; disposing the profile ends that
-turn. Results and launch logs are kept in the reported disposable directory.
+The final synthetic approval stays unanswered. The test checks that its
+permission hook runs while the title, panel presentation and status bar
+remain blue. Disposing the profile ends that turn. Results and launch logs
+are kept in the reported disposable directory.
 Native consent dialogs are exercised by the setup controller tests.
 
 The separate `npm run research:hooks` fixture verifies a blocking question and

@@ -5,10 +5,13 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { privateDirectory, EVENTS } = require('./activity-helper');
+const { startsTurn } = require('./activity-state');
 const { atomic } = require('./project-hooks');
 
 const RETAIN_MS = 5 * 60 * 1000;
 const OUTCOME_WAIT_MS = 30 * 60 * 1000;
+const HEADER_WAIT_MS = 5000;
+const ACTIVE_POLL_MS = 100;
 const BATCH = 128;
 const CHUNK = 256 * 1024;
 const MAX_LINE = 2 * CHUNK;
@@ -46,10 +49,15 @@ class ActivityEvents {
     this.lease();
     this.running = true;
     try {
-      this.watcher = fs.watch(this.root, { persistent: false }, (_type, name) => {
+      const watcher = fs.watch(this.root, { persistent: false }, (_type, name) => {
         if (!name || EVENT_NAME.test(name)) this.wake();
       });
-      this.watcher.on('error', () => this.watcher.close());
+      watcher.on('error', () => {
+        watcher.close();
+        this.watcher = null;
+        this.wake();
+      });
+      this.watcher = watcher;
     } catch {
       // The fallback timer also handles unsupported or dropped watch events.
     }
@@ -125,7 +133,7 @@ class ActivityEvents {
   wake() {
     if (this.closed || this.changed) return;
     this.changed = true;
-    if (!this.scanning) this.schedule(20);
+    if (!this.scanning) this.schedule(0);
   }
   schedule(delay) {
     clearTimeout(this.timer);
@@ -143,6 +151,7 @@ class ActivityEvents {
     if (this.closed || this.scanning) return;
     this.scanning = true;
     this.changed = false;
+    this.updated = false;
     let pending = false;
     try {
       this.lease();
@@ -160,10 +169,7 @@ class ActivityEvents {
         this.seen.set(name, at);
         const event = await this.readEvent(name, at, now);
         if (this.closed) return;
-        if (event) {
-          this.onEvent(event);
-          this.trackTranscript(event);
-        }
+        if (event) this.trackTranscript(event);
       }
       if (this.running) await this.scanRecentSessions(now);
       // Use bounded, round-robin cursor work when several chats have outstanding turns.
@@ -173,32 +179,46 @@ class ActivityEvents {
         if (this.transcripts.get(file) !== cursor) continue;
         for (const [id, at] of cursor.pending)
           if (now - at >= OUTCOME_WAIT_MS) cursor.pending.delete(id);
-        if (!cursor.pending.size && !cursor.changed) {
+        while (cursor.hooks.length && now - cursor.hooks[0].at > HEADER_WAIT_MS)
+          cursor.hooks.shift();
+        if (!cursor.pending.size && !cursor.changed && !cursor.hooks.length) {
           if (now - cursor.lastEvent >= RETAIN_MS) this.transcripts.delete(file);
           continue;
         }
         pending = true;
-        if (reads++ >= 4) continue;
+        if (reads++ >= 4) {
+          if (cursor.changed) this.changed = true;
+          continue;
+        }
         this.transcripts.delete(file);
         this.transcripts.set(file, cursor);
         cursor.changed = false;
-        if (await this.readTranscript(file, cursor)) cursor.changed = true;
+        // Yield between bounded chunks, but don't wait for a timer or another write
+        // when the file already contains more data.
+        if (await this.readTranscript(file, cursor)) {
+          cursor.changed = true;
+          this.changed = true;
+        }
         for (const [turnId, terminal] of cursor.terminals) {
           if (this.closed) return;
-          if (cursor.pending.delete(turnId))
+          if (cursor.pending.delete(turnId)) {
+            this.updated = true;
             this.onTerminal(
               cursor.sessionId,
               terminal.payload,
               terminal.at,
               terminal.at >= this.startedAt,
             );
+          }
         }
         if (!cursor.pending.size && !cursor.changed && cursor.remainder?.length) {
           cursor.offset -= cursor.remainder.length;
           cursor.remainder = Buffer.alloc(0);
         }
       }
-      if (!this.closed) this.onBatch();
+      // The extension's regular refresh also expires old states. Empty polls
+      // and unrelated session writes don't need to repaint the window.
+      if (!this.closed && this.updated) this.onBatch();
       if (candidates.length > BATCH) this.changed = true;
       for (const [name, at] of this.seen) if (at < now - RETAIN_MS) this.seen.delete(name);
       while (this.seen.size > 4096) this.seen.delete(this.seen.keys().next().value);
@@ -213,7 +233,8 @@ class ActivityEvents {
       }
     } finally {
       this.scanning = false;
-      if (!this.closed && this.running) this.schedule(this.changed ? 20 : pending ? 400 : 1000);
+      if (!this.closed && this.running)
+        this.schedule(this.changed ? 0 : pending || !this.watcher ? ACTIVE_POLL_MS : 1000);
     }
   }
   async readEvent(name, at, now) {
@@ -232,10 +253,10 @@ class ActivityEvents {
         event.project === this.project &&
         event.at === at &&
         EVENTS.has(event.event) &&
+        event.event !== 'PermissionRequest' &&
         identifier(event.sessionId) &&
         (event.turnId === null || identifier(event.turnId)) &&
-        typeof event.cwd === 'string' &&
-        (event.cwd === this.project || contained(this.project, path.resolve(event.cwd)))
+        event.cwd === this.project
       )
         return event;
     } catch {
@@ -248,27 +269,39 @@ class ActivityEvents {
     if (typeof event.transcriptPath !== 'string' || !path.isAbsolute(event.transcriptPath)) return;
     const file = path.resolve(event.transcriptPath);
     if (!file.endsWith('.jsonl') || !this.folders.some((folder) => contained(folder, file))) return;
-    const cursor = this.transcript(file, event.sessionId);
-    if (!cursor.sessionId) {
-      cursor.sessionId = event.sessionId;
-      cursor.identity = null;
-    }
-    if (cursor.sessionId !== event.sessionId) return;
-    cursor.lastEvent = Math.max(event.at, cursor.lastEvent || 0);
-    if (event.turnId) cursor.pending.set(event.turnId, event.at);
-    if (cursor.pending.size > BATCH) cursor.pending.delete(cursor.pending.keys().next().value);
+    // A tool can run in a different project. The hook is only a hint until
+    // the session file independently identifies this VS Code project.
+    const cursor = this.transcript(file, true);
+    const { sessionId, turnId, at } = event;
+    cursor.hooks.push({ event: event.event, sessionId, turnId, at });
+    if (cursor.hooks.length > BATCH) cursor.hooks.shift();
+    cursor.lastEvent = Math.max(at, cursor.lastEvent || 0);
+    cursor.changed = true;
   }
-  transcript(file, sessionId = null) {
+  transcript(file, fromHook = false) {
     const existing = this.transcripts.get(file);
     if (existing) return existing;
     if (this.transcripts.size >= 64) {
-      const idle = [...this.transcripts].find(([, cursor]) => !cursor.pending.size)?.[0];
-      if (!idle && !sessionId) return null;
+      const idle = [...this.transcripts].find(
+        ([, cursor]) => !cursor.pending.size && !cursor.hooks.length,
+      )?.[0];
+      if (!idle && !fromHook) return null;
       this.transcripts.delete(idle ?? this.transcripts.keys().next().value);
     }
-    const cursor = { sessionId, pending: new Map(), terminals: new Map() };
+    const cursor = { hooks: [], pending: new Map(), terminals: new Map() };
     this.transcripts.set(file, cursor);
     return cursor;
+  }
+  accept(cursor, event) {
+    if (this.closed || event.sessionId !== cursor.sessionId) return;
+    const { turnId } = event;
+    if (event.event !== 'SessionStart') {
+      if (!turnId || (!startsTurn(event.event) && !cursor.pending.has(turnId))) return;
+      cursor.pending.set(turnId, event.at);
+      if (cursor.pending.size > BATCH) cursor.pending.delete(cursor.pending.keys().next().value);
+    }
+    this.updated = true;
+    this.onEvent(event);
   }
   async readTranscript(file, cursor) {
     let handle;
@@ -292,30 +325,31 @@ class ActivityEvents {
         if (end < 0) return;
         const meta = JSON.parse(header.subarray(0, end).toString('utf8'));
         const sessionId = meta.payload?.session_id || meta.payload?.id;
-        if (
-          meta.type !== 'session_meta' ||
-          !identifier(sessionId) ||
-          (cursor.sessionId && cursor.sessionId !== sessionId)
-        )
-          return;
-        const cwd = meta.payload.cwd;
+        const cwd = meta.payload?.cwd;
         const workspace =
-          meta.payload.source === 'vscode' && typeof cwd === 'string' && path.isAbsolute(cwd)
+          meta.type === 'session_meta' &&
+          identifier(sessionId) &&
+          meta.payload.source === 'vscode' &&
+          typeof cwd === 'string' &&
+          path.isAbsolute(cwd)
             ? await fsp.realpath(cwd).catch(() => null)
             : null;
-        cursor.projectSession = Boolean(
-          workspace && (workspace === this.project || contained(this.project, workspace)),
-        );
+        if (workspace !== this.project || cursor.sessionId !== sessionId) cursor.pending.clear();
         cursor.identity = identity;
-        if (!cursor.sessionId && !cursor.projectSession) return;
-        cursor.sessionId = sessionId;
+        cursor.sessionId = workspace === this.project ? sessionId : null;
+        cursor.terminals.clear();
         cursor.offset = Math.max(end + 1, stat.size - MAX_LINE);
         cursor.remainder = Buffer.alloc(0);
-        const previous = Buffer.alloc(1);
-        await handle.read(previous, 0, 1, cursor.offset - 1);
-        cursor.skipLine = previous[0] !== 10;
-        cursor.terminals.clear();
+        cursor.skipLine = false;
+        if (cursor.sessionId && cursor.offset > end + 1) {
+          const previous = Buffer.alloc(1);
+          await handle.read(previous, 0, 1, cursor.offset - 1);
+          cursor.skipLine = previous[0] !== 10;
+        }
       }
+      if (this.closed) return;
+      for (const event of cursor.hooks) this.accept(cursor, event);
+      cursor.hooks.length = 0;
       if (!cursor.sessionId) return;
       const bytes = Math.min(CHUNK, stat.size - cursor.offset);
       if (!bytes) return;
@@ -335,7 +369,7 @@ class ActivityEvents {
         cursor.remainder = Buffer.alloc(0);
         cursor.skipLine = true;
       }
-      return cursor.offset < stat.size;
+      return bytesRead > 0 && cursor.offset < stat.size;
     } catch {
       // Session files can be delayed, moved, truncated or unavailable.
     } finally {
@@ -352,16 +386,17 @@ class ActivityEvents {
       if (!identifier(turnId) || !Number.isFinite(at)) return;
       if (payload.type === 'task_started' || payload.type === 'turn_started') {
         if (
-          cursor.projectSession &&
           at >= this.startedAt &&
           at <= Date.now() + 5000 &&
           !cursor.pending.has(turnId) &&
           !cursor.terminals.has(turnId)
         ) {
-          cursor.pending.set(turnId, at);
-          if (cursor.pending.size > BATCH)
-            cursor.pending.delete(cursor.pending.keys().next().value);
-          this.onEvent({ event: 'TranscriptTurnStarted', sessionId: cursor.sessionId, turnId, at });
+          this.accept(cursor, {
+            event: 'TranscriptTurnStarted',
+            sessionId: cursor.sessionId,
+            turnId,
+            at,
+          });
         }
         return;
       }

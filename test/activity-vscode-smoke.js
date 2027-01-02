@@ -102,9 +102,9 @@ async function run() {
       'model-request lifecycle hook',
     );
     result.modelRequestHook = true;
-    await checkTitle('🔵', 'Working');
+    await checkTitle('🔵', ' - working');
     await vscode.window.showTextDocument(vscode.Uri.file(path.join(root, 'project/example.txt')));
-    await checkTitle('🔵', 'Working', 'example.txt');
+    await checkTitle('🔵', ' - working', 'example.txt');
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     await fetch(url + '/control/normal');
     await until(
@@ -117,7 +117,7 @@ async function run() {
     result.states.push('finished');
     await until(() => fs.existsSync(path.join(root, 'global-Stop')), 'global completion hook');
     result.globalCompletionHook = true;
-    await checkTitle('🟣', 'Finished');
+    await checkTitle('🟣', ' - Finished');
     await vscode.commands.executeCommand('codexActivity.acknowledge');
     assert.equal(api.summary().unread, 0);
     mark('first-acknowledged');
@@ -195,20 +195,21 @@ async function run() {
     await fetch(url + '/control/approval');
     await prompt('HOOK_ACTIVITY_APPROVAL: perform the synthetic fixture action.');
     await until(
-      () => api.summary().state === 'attention' && api.beacon().color === '#edb537',
-      'amber approval signal in the status bar',
-    );
-    await until(
       () => fs.existsSync(path.join(root, 'global-PermissionRequest')),
       'global permission hook',
     );
     result.globalPermissionHook = true;
-    assert.equal(api.presentation().color, '#edb537');
-    assert.equal(api.beacon().color, '#edb537');
+    await until(
+      () => api.summary().state === 'working' && api.beacon().color === '#2864e8',
+      'approval request leaves the active turn blue',
+    );
+    await checkTitle('🔵', ' - working');
+    assert.equal(api.presentation().color, '#2864e8');
+    assert.equal(api.beacon().color, '#2864e8');
     assert.equal(api.panelVisible(), false, 'Activity never opens the detail panel');
     await vscode.commands.executeCommand('codexActivity.show');
     await until(() => api.panelVisible(), 'optional detail panel opens on request');
-    result.states.push('attention');
+    result.states.push('working during approval');
     result.passed = true;
   } catch (error) {
     result.error = error.message;

@@ -1,13 +1,10 @@
 'use strict';
 const STALE_MS = 2 * 60 * 1000;
 const MAX_TURNS = 128;
-const MAX_TOOLS = 256;
 const TERMINAL_PHASES = new Set(['finished', 'failed', 'interrupted']);
 const keyOf = (sessionId, turnId) => sessionId + '\0' + turnId;
-const remember = (map, id, value) => {
-  map.set(id, value);
-  if (map.size > MAX_TOOLS) map.delete(map.keys().next().value);
-};
+const startsTurn = (event) =>
+  event === 'UserPromptSubmit' || event === 'PreModelRequest' || event === 'TranscriptTurnStarted';
 
 class ActivityState {
   constructor(saved = []) {
@@ -26,20 +23,21 @@ class ActivityState {
     }
   }
   accept(event) {
-    this.connected = true;
-    if (!event.turnId) return;
+    if (event.event === 'SessionStart') {
+      this.connected = true;
+      return;
+    }
+    if (!event.turnId || event.event === 'PermissionRequest') return;
     const key = keyOf(event.sessionId, event.turnId);
     let turn = this.turns.get(key);
     if (!turn) {
+      if (!startsTurn(event.event)) return;
+      this.connected = true;
       turn = {
         sessionId: event.sessionId,
         turnId: event.turnId,
         at: event.at,
         phase: 'working',
-        toolStarts: new Map(),
-        toolEnds: new Set(),
-        questions: new Map(),
-        permissions: new Map(),
       };
       this.turns.set(key, turn);
       if (this.turns.size > MAX_TURNS) {
@@ -51,42 +49,12 @@ class ActivityState {
         this.turns.delete(evict[0]);
       }
     }
-    if (turn.terminal) return;
-    const { at, toolName, toolUseId } = event;
-    const startingTool = event.event === 'PreToolUse' && toolUseId && !turn.toolEnds.has(toolUseId);
-    if (
-      turn.phase === 'checking' &&
-      at >= turn.at &&
-      (event.event === 'PreModelRequest' || (startingTool && !turn.toolStarts.has(toolUseId)))
-    )
-      turn.phase = 'working';
-    if (event.event === 'PostToolUse') {
-      if (toolUseId) {
-        turn.toolEnds.add(toolUseId);
-        if (turn.toolEnds.size > MAX_TOOLS)
-          turn.toolEnds.delete(turn.toolEnds.values().next().value);
-        turn.toolStarts.delete(toolUseId);
-        turn.questions.delete(toolUseId);
-      }
-      if (
-        toolName &&
-        at >= (turn.permissions.get(toolName) ?? Infinity) &&
-        ![...turn.toolStarts.values()].includes(toolName)
-      )
-        turn.permissions.delete(toolName);
-    } else if (turn.phase === 'working' && startingTool) {
-      remember(turn.toolStarts, toolUseId, toolName);
-      if (toolName === 'request_user_input') remember(turn.questions, toolUseId, at);
-    } else if (turn.phase === 'working' && event.event === 'PermissionRequest' && toolName) {
-      remember(turn.permissions, toolName, Math.max(at, turn.permissions.get(toolName) || 0));
-    }
-    if (at < turn.at) return;
-    turn.at = at;
-    if (event.event === 'Interrupt' || (event.event === 'Stop' && turn.phase !== 'stopping')) {
-      turn.phase = event.event === 'Interrupt' ? 'stopping' : 'checking';
-      turn.questions.clear();
-      turn.permissions.clear();
-    }
+    if (turn.terminal || event.at < turn.at || turn.phase === 'stopping') return;
+    if (event.event === 'Interrupt') turn.phase = 'stopping';
+    else if (event.event === 'Stop') turn.phase = 'checking';
+    else if (event.event === 'PreModelRequest') turn.phase = 'working';
+    else if (turn.phase !== 'working') return;
+    turn.at = event.at;
   }
   terminal(sessionId, payload, at, unread = true) {
     const turnId = payload.turn_id || payload.root_turn_id;
@@ -127,24 +95,19 @@ class ActivityState {
     );
     const live = turns.filter((turn) => !turn.terminal);
     const fresh = live.filter((turn) => now - turn.at < STALE_MS);
-    const working = fresh.filter((turn) => turn.phase === 'working');
-    const attention = working.some((turn) =>
-      [...turn.permissions.values(), ...turn.questions.values()].some((at) => now - at < STALE_MS),
-    );
+    const working = fresh.some((turn) => turn.phase === 'working');
     const unread = turns.filter((turn) => turn.unread);
     const latest = unread.filter((turn) => !turn.restored).sort((a, b) => b.at - a.at)[0];
     const stale = live.some((turn) => !latest || turn.at >= latest.at);
-    const phase = attention
-      ? 'attention'
-      : working.length
-        ? 'working'
-        : fresh.length
-          ? 'checking'
-          : stale
-            ? 'unknown'
-            : latest && now - latest.at < STALE_MS
-              ? latest.phase
-              : 'idle';
+    const phase = working
+      ? 'working'
+      : fresh.length
+        ? 'checking'
+        : stale
+          ? 'unknown'
+          : latest && now - latest.at < STALE_MS
+            ? latest.phase
+            : 'idle';
     return {
       state: phase,
       unread: unread.length,
@@ -169,4 +132,4 @@ class ActivityState {
       }));
   }
 }
-module.exports = { ActivityState, STALE_MS };
+module.exports = { ActivityState, STALE_MS, startsTurn };

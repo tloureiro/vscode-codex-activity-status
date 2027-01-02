@@ -19,7 +19,9 @@ receiver for each open, trusted local VS Code folder. It receives one stream
 per project in a private temporary directory specific to that Codex home.
 The helper matches the reported workspace directory to open folders, including
 parent folders, and publishes once per matched project with a live receiver.
-Several windows on the same folder read the same stream. Separate Codex homes
+The receiver only accepts activity for a verified VS Code session with the
+exact project folder. A parent folder receiving a copy does not inherit the
+child's status. Several windows on the same folder read the same stream. Separate Codex homes
 use separate streams. A valid global installation takes precedence over this
 extension's project hooks so each window listens to a single source.
 
@@ -104,10 +106,13 @@ supply fewer fields.
 The event directory is private and shared by receivers for a canonical project.
 Each window has a separate lease, renewed every four seconds and expiring after
 15 seconds. Hooks publish only when a live lease is present. Filesystem
-notifications wake the observer with a timer fallback. The receiver batches
-updates and tracks bounded event and transcript work. A new receiver skips
+notifications wake the observer immediately. The receiver reads bounded
+chunks and yields between batches, scheduling the next batch immediately when
+there is a backlog. It polls at 100 ms while waiting for an outcome or session
+header, or if the hook directory watcher fails. The idle fallback is one second.
+A new receiver skips
 earlier event files, and expired events, leases and abandoned temporary lease files are pruned while a receiver runs. A window opened
-mid-turn learns about that turn when it receives another signal. A completion
+mid-turn can learn about that turn from a new model request. A completion
 timestamp before the receiver starts cannot make a late hook create an unread
 completion. Old inspections and acknowledged outcomes are discarded from
 workspace storage. Unread confirmed outcomes persist until acknowledged or
@@ -121,21 +126,25 @@ when the turn retries, so it isn't used as a terminal signal. `SessionEnd` runs
 synchronously and describes session shutdown, which can happen well after a
 turn or window switch. The observer uses the asynchronous hooks above.
 
-An observed permission or question request is an attention candidate. Question
-boundaries pair by tool-use ID. Permission input lacks that ID, so a subsequent
-matching tool completion can clear the candidate when no other observed tool
-with that name remains. Attention expires independently of other activity.
-Neither hooks nor stored records establish definitive current approval or input
-state. Signals can be delayed, out of order or dropped.
+The receiver ignores `PermissionRequest`. Question tools follow the same rules
+as other tools. They can refresh a working turn but cannot start one or
+resume it after Stop. The eight hook declarations stay intact for compatibility.
+Codex handles approvals and questions. The extension makes no approval decisions
+and cannot determine whether input is pending.
 
-The observer also watches for changes to existing session files. A turn-start
-record can recover a missing hook signal when the file identifies a VS Code
-session in the observed project and the record was written after monitoring
-began. The watch does not replay earlier turns or discover approvals. For both
-hook and file signals, the reader checks that the JSONL file is under the
-active Codex home's `sessions` or `archived_sessions`, belongs to the current
-user and has matching session metadata. It opens files read-only and
-incrementally reads a bounded tail.
+Before reporting activity, the receiver checks the JSONL file under the active
+Codex home's `sessions` or `archived_sessions`. The file must belong to the
+current user. Its header must identify a `vscode` session whose canonical
+working directory equals the selected project folder. Hooks must also match
+the session ID and report that exact folder. The receiver keeps a bounded
+queue for up to five seconds while waiting for delayed headers. A missing
+or unsupported header can suppress activity. A tool's working directory alone
+cannot establish which project owns a turn.
+
+A verified prompt or model request can start activity. The receiver also
+watches session files for turn starts recorded after monitoring began, so a
+missed hook can still be recovered. The reader opens files read-only and
+incrementally reads a bounded tail. For a matching session and turn,
 `task_complete` or `turn_complete` confirms success or failure, and
 `turn_aborted` confirms interruption or failure when it carries an error. A
 Stop hook only moves a turn to outcome checking. Unavailable, rewritten or

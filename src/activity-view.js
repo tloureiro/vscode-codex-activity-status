@@ -13,13 +13,6 @@ const PRESENTATION = {
     ink: '#ffffff',
     symbol: '◌',
   },
-  attention: {
-    title: 'Attention requested',
-    detail: 'Check the latest request in Codex',
-    color: '#edb537',
-    ink: '#27200f',
-    symbol: '!',
-  },
   finished: {
     title: 'Finished',
     detail: 'Ready for your review',
@@ -85,7 +78,7 @@ function presentation(model) {
   if (!model.summary.connected && !model.summary.unread)
     return neutral(
       'Waiting for activity',
-      'Waiting for this workspace to receive a hook signal. If you just set up, review the hooks in Codex settings → Hooks and start a new chat.',
+      'Waiting for a VS Code session in this exact folder. After setup, review the hooks in Codex settings → Hooks and start a new chat.',
     );
   return PRESENTATION[model.summary.state] || PRESENTATION.unknown;
 }
@@ -93,7 +86,6 @@ function presentation(model) {
 function html(model) {
   const { title, detail, color, ink, symbol } = presentation(model);
   const nonce = crypto.randomBytes(18).toString('base64');
-  const attention = model.summary.state === 'attention';
   const needsSetup = model.project && ['setup', 'update'].includes(model.health.code);
   const scope = model.sessionId
     ? 'Thread ' + model.sessionId.slice(0, 8)
@@ -126,7 +118,7 @@ function html(model) {
       .symbol {
         font-size: 36px; font-weight: 600; width: 48px; min-width: 48px; height: 48px;
         display: grid; place-items: center; border: 3px solid currentColor;
-        border-radius: ${attention ? '10px' : '50%'}; line-height: 1;
+        border-radius: 50%; line-height: 1;
       }
       h1 { font-size: clamp(18px, 3vw, 27px); letter-spacing: -.5px; font-weight: 650; margin: 0 0 5px; }
       .detail { font-size: 12px; opacity: .9; line-height: 1.4; max-width: 65ch; }

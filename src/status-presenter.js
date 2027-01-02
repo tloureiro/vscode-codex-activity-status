@@ -8,12 +8,12 @@ class StatusPresenter {
   }
   update(model, width = 24) {
     const p = presentation(model);
-    const openCodex = ['working', 'attention', 'checking', 'unknown'].includes(model.summary.state);
+    const openCodex = ['working', 'checking', 'unknown'].includes(model.summary.state);
     const active =
       model.enabled &&
       model.health.code === 'installed' &&
       (model.summary.connected || model.summary.unread > 0) &&
-      ['working', 'attention', 'finished', 'failed'].includes(model.summary.state);
+      ['working', 'finished', 'failed'].includes(model.summary.state);
     this.publish(active ? model.summary.state : null);
     const blocks = Math.max(8, Math.min(48, Number.isFinite(width) ? Math.round(width) : 24));
     const text = `${active ? '█'.repeat(blocks) : '$(pulse)'} Codex: ${p.title.toLowerCase()}`;
@@ -63,8 +63,7 @@ class StatusPresenter {
 }
 
 const titles = {
-  working: ['🔵 ', 'Working'],
-  attention: ['🟠 ', 'Needs attention'],
+  working: ['🔵 ', 'working'],
   finished: ['🟣 ', 'Finished'],
   failed: ['🔴 ', 'Failed'],
 };

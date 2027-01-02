@@ -39,6 +39,18 @@ function signal(overrides = {}) {
     ...overrides,
   };
 }
+function sessionHeader(id, cwd, source = 'vscode') {
+  return JSON.stringify({ type: 'session_meta', payload: { id, cwd, source } }) + '\n';
+}
+function turnRecord(type, turnId, at = Date.now()) {
+  return (
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date(at).toISOString(),
+      payload: { type, turn_id: turnId },
+    }) + '\n'
+  );
+}
 
 test('installation is planned without writes, ignored by default, and removed without touching unrelated files', (t) => {
   const { hooks, project } = fixture(t);
@@ -212,7 +224,7 @@ test('state confirms outcomes, preserves unread state across reload, ignores lat
   state.accept(signal());
   assert.equal(state.summary(1000).state, 'working');
   state.accept(signal({ event: 'PermissionRequest', toolName: 'Bash', at: 1010 }));
-  assert.equal(state.summary(1010).state, 'attention');
+  assert.equal(state.summary(1010).state, 'working');
   state.accept(signal({ event: 'Stop', at: 1020 }));
   assert.equal(state.summary(1020).state, 'checking');
   assert.equal(state.summary(1020 + STALE_MS).state, 'unknown');
@@ -257,32 +269,22 @@ test('an unread completion cannot mask a newer turn whose signals go quiet', () 
   assert.equal(state.summary(1020 + STALE_MS).unread, 1);
 });
 
-test('a new tool can resume activity after Stop when a model hook is missing', () => {
+test('tool, permission and stop signals cannot establish a turn', () => {
   const state = new ActivityState();
-  const tool = { event: 'PreToolUse', toolName: 'request_user_input', toolUseId: 'tool' };
-  state.accept(signal({ ...tool, at: 1000 }));
-  state.accept(signal({ event: 'Stop', at: 1010 }));
-  state.accept(signal({ ...tool, at: 1020 }));
-  assert.equal(state.summary(1020).state, 'checking');
-  state.accept(signal({ ...tool, toolUseId: 'new-tool', at: 1030 }));
-  assert.equal(state.summary(1030).state, 'attention');
-  state.accept(signal({ ...tool, event: 'PostToolUse', toolUseId: 'new-tool', at: 1040 }));
-  assert.equal(state.summary(1040).state, 'working');
-  state.accept(signal({ event: 'Interrupt', at: 1050 }));
-  state.accept(signal({ ...tool, toolUseId: 'late-tool', at: 1060 }));
-  assert.equal(state.summary(1060).state, 'checking');
+  for (const event of ['PreToolUse', 'PermissionRequest', 'PostToolUse', 'Stop', 'Interrupt'])
+    state.accept(signal({ event, toolName: 'Bash', toolUseId: 'tool' }));
+  assert.equal(state.terminal('session', { type: 'task_complete', turn_id: 'turn' }, 1010), false);
+  assert.deepEqual(state.summary(1020), {
+    state: 'idle',
+    connected: false,
+    conversations: 0,
+    unread: 0,
+  });
 });
 
-test('late tool-start delivery cannot recreate a resolved question signal', () => {
+test('questions stay blue and permission requests never extend the activity timeout', () => {
   const state = new ActivityState();
-  state.accept(
-    signal({
-      event: 'PostToolUse',
-      toolUseId: 'question',
-      toolName: 'request_user_input',
-      at: 1000,
-    }),
-  );
+  state.accept(signal({ event: 'PreModelRequest' }));
   state.accept(
     signal({
       event: 'PreToolUse',
@@ -292,15 +294,87 @@ test('late tool-start delivery cannot recreate a resolved question signal', () =
     }),
   );
   assert.equal(state.summary(1020).state, 'working');
+  state.accept(signal({ event: 'PermissionRequest', toolName: 'Bash', at: 1030 }));
+  assert.equal(state.summary(1040).state, 'working');
+  assert.equal(state.summary(1010 + STALE_MS).state, 'unknown');
 });
 
-test('a delayed tool-start cannot erase its pending approval signal', () => {
+test('another project running tools here, CLI hooks and unverified sessions stay silent', async (t) => {
+  const { project, home, hooks } = fixture(t);
+  const manifest = hooks.install(hooks.plan(process.execPath));
+  const events = [];
+  const receiver = new ActivityEvents(
+    manifest,
+    (e) => events.push(e),
+    (e) => events.push(e),
+    { codexHome: home },
+  );
+  t.after(() => receiver.dispose());
+  receiver.lease();
+  fs.mkdirSync(path.join(home, 'sessions'));
+  const child = path.join(project, 'child');
+  fs.mkdirSync(child);
+  for (const [id, cwd, source] of [
+    ['sibling', home, 'vscode'],
+    ['nested', child, 'vscode'],
+    ['terminal', project, 'cli'],
+    ['unknown', project, null],
+  ]) {
+    const transcript = path.join(home, 'sessions', id + '.jsonl');
+    fs.writeFileSync(
+      transcript,
+      sessionHeader(id, cwd, source) + turnRecord('task_started', 'turn'),
+    );
+    for (const event of ['PreToolUse', 'PermissionRequest', 'PostToolUse', 'PreModelRequest']) {
+      const hook = input(project, {
+        hook_event_name: event,
+        session_id: id,
+        transcript_path: transcript,
+      });
+      assert.equal(emit(JSON.stringify(hook), manifest), true);
+    }
+    await receiver.scan();
+    fs.appendFileSync(transcript, turnRecord('task_complete', 'turn'));
+    receiver.noteTranscriptChange(transcript, Date.now());
+    await receiver.scan();
+  }
+  assert.equal(emit(JSON.stringify(input(project)), manifest), true);
+  await receiver.scan();
+  assert.deepEqual(events, []);
+});
+
+test('a hook waits for a complete session header and a large backlog drains without polling pauses', async (t) => {
+  const { project, home, hooks } = fixture(t);
+  const manifest = hooks.install(hooks.plan(process.execPath));
   const state = new ActivityState();
-  state.accept(signal({ event: 'PermissionRequest', toolName: 'Bash', at: 1000 }));
-  state.accept(signal({ event: 'PreToolUse', toolName: 'Bash', at: 1010 }));
-  assert.equal(state.summary(1020).state, 'attention');
-  state.accept(signal({ event: 'PostToolUse', toolName: 'Bash', at: 1030 }));
-  assert.equal(state.summary(1040).state, 'working');
+  const receiver = new ActivityEvents(
+    manifest,
+    (e) => state.accept(e),
+    (...args) => state.terminal(...args),
+    { codexHome: home },
+  );
+  t.after(() => receiver.dispose());
+  receiver.lease();
+  fs.mkdirSync(path.join(home, 'sessions'));
+  const transcript = path.join(home, 'sessions/session.jsonl');
+  emit(JSON.stringify(input(project, { transcript_path: transcript })), manifest);
+  await receiver.scan();
+  assert.equal(state.summary().state, 'idle');
+  fs.writeFileSync(transcript, sessionHeader('session', project).trimEnd());
+  await receiver.scan();
+  assert.equal(state.summary().state, 'idle');
+  fs.appendFileSync(transcript, '\n');
+  await receiver.scan();
+  assert.equal(state.summary().state, 'working');
+
+  const large = JSON.stringify({ type: 'response_item', text: 'x'.repeat(1024 * 1024) });
+  fs.appendFileSync(transcript, large + '\n' + turnRecord('task_complete', 'turn'));
+  await receiver.scan();
+  assert.equal(receiver.changed, true, 'schedule another batch immediately');
+  for (let i = 0; i < 8 && receiver.changed; i++) await receiver.scan();
+  assert.equal(receiver.changed, false, 'stop draining when the reader catches up');
+  assert.equal(state.summary().state, 'finished');
+  assert.equal(state.summary().unread, 1);
 });
 
 test('receiver confirms outcomes even when hooks arrive late and never retains transcript content', async (t) => {
@@ -319,8 +393,7 @@ test('receiver confirms outcomes even when hooks arrive late and never retains t
   const transcript = path.join(directory, 'test.jsonl');
   fs.writeFileSync(
     transcript,
-    JSON.stringify({ type: 'session_meta', payload: { id: 'session' } }) +
-      '\n' +
+    sessionHeader('session', project) +
       JSON.stringify({
         type: 'event_msg',
         timestamp: new Date().toISOString(),
@@ -345,6 +418,7 @@ test('receiver confirms outcomes even when hooks arrive late and never retains t
   emit(JSON.stringify(input(project, { turn_id: 'foreign', transcript_path: foreign })), config);
   await events.scan();
   assert.equal(events.transcripts.has(foreign), false);
+  assert.equal(state.turns.size, 2);
   events.dispose();
   assert.equal(fs.existsSync(events.receiver), false);
   assert.equal(emit(JSON.stringify(input(project)), config), false);
@@ -379,34 +453,28 @@ test(
       while (state.summary().state !== expected && Date.now() < deadline) await wait(25);
       assert.equal(state.summary().state, expected);
     };
-    const record = (type, turnId, at = Date.now()) =>
-      JSON.stringify({
-        type: 'event_msg',
-        timestamp: new Date(at).toISOString(),
-        payload: { type, turn_id: turnId },
-      }) + '\n';
     const write = (id, cwd, source, lines) => {
       const file = path.join(sessionDirectory, id + '.jsonl');
-      fs.writeFileSync(
-        file,
-        JSON.stringify({ type: 'session_meta', payload: { id, cwd, source } }) + '\n' + lines,
-      );
+      fs.writeFileSync(file, sessionHeader(id, cwd, source) + lines);
       return file;
     };
-    write('foreign', home, 'vscode', record('task_started', 'foreign'));
-    write('terminal-client', project, 'cli', record('task_started', 'terminal-client'));
+    write('foreign', home, 'vscode', turnRecord('task_started', 'foreign'));
+    const child = path.join(project, 'child');
+    fs.mkdirSync(child);
+    write('nested', child, 'vscode', turnRecord('task_started', 'nested'));
+    write('terminal-client', project, 'cli', turnRecord('task_started', 'terminal-client'));
     const transcript = write(
       'project',
       project,
       'vscode',
-      record('task_started', 'previous', receiver.startedAt - 10000) +
-        record('task_complete', 'previous', receiver.startedAt - 9000) +
-        record('task_started', 'current'),
+      turnRecord('task_started', 'previous', receiver.startedAt - 10000) +
+        turnRecord('task_complete', 'previous', receiver.startedAt - 9000) +
+        turnRecord('task_started', 'current'),
     );
     await waitForState('working');
     assert.deepEqual(state.sessions(), ['project']);
     assert.equal(state.summary().unread, 0);
-    fs.appendFileSync(transcript, record('task_complete', 'current'));
+    fs.appendFileSync(transcript, turnRecord('task_complete', 'current'));
     await waitForState('finished');
     assert.equal(state.summary().unread, 1);
     assert.equal(state.turns.size, 1);
@@ -423,13 +491,13 @@ test('webview escapes project names, constrains scripts, and repaints a recreate
     project: '/local',
     projectName: '<img onerror="bad">',
     health: { code: 'installed' },
-    summary: { state: 'attention', connected: true, unread: 0 },
+    summary: { state: 'working', connected: true, unread: 0 },
   };
-  assert.equal(presentation(model).color, '#edb537');
+  assert.equal(presentation(model).color, '#2864e8');
   const rendered = html(model);
   assert.doesNotMatch(rendered, /<img onerror/);
   assert.match(rendered, /default-src 'none'/);
-  assert.match(rendered, /Attention requested/);
+  assert.match(rendered, /Working/);
   let clicks = 0;
   const provider = new ActivityView(() => model, { acknowledge: () => clicks++ });
   const view = () => {
@@ -463,7 +531,7 @@ test('webview escapes project names, constrains scripts, and repaints a recreate
   second.visible = false;
   model.summary.state = 'finished';
   provider.update(model);
-  assert.match(second.webview.html, /Attention requested/);
+  assert.match(second.webview.html, /Working/);
   second.visible = true;
   second.events.visibility();
   assert.match(second.webview.html, /Finished/);
@@ -586,20 +654,12 @@ test('an owned installation moved with its project can be updated without touchi
   assert.match(fs.readFileSync(next.hooksFile, 'utf8'), /renamed-project/);
 });
 
-test('only the matching question clears and newer model activity can follow an unconfirmed Stop', () => {
+test('only a new model request resumes activity after an unconfirmed Stop', () => {
   const state = new ActivityState();
-  for (const toolUseId of ['one', 'two']) {
-    state.accept(signal({ event: 'PreToolUse', toolUseId, toolName: 'request_user_input' }));
-  }
-  state.accept(
-    signal({ event: 'PostToolUse', toolUseId: 'one', toolName: 'request_user_input', at: 1001 }),
-  );
-  assert.equal(state.summary(1001).state, 'attention');
-  state.accept(
-    signal({ event: 'PostToolUse', toolUseId: 'two', toolName: 'request_user_input', at: 1002 }),
-  );
+  state.accept(signal());
   assert.equal(state.summary(1002).state, 'working');
   state.accept(signal({ event: 'Stop', at: 1003 }));
+  state.accept(signal({ event: 'PreToolUse', toolUseId: 'tool', at: 1004 }));
   state.accept(signal({ event: 'PostToolUse', at: 1004 }));
   assert.equal(state.summary(1004).state, 'checking');
   state.accept(signal({ event: 'PreModelRequest', at: 1005 }));
@@ -644,21 +704,11 @@ test('new receivers skip a backlog and reject a rollout from another session', a
   const transcript = path.join(directory, 'other.jsonl');
   fs.writeFileSync(
     transcript,
-    JSON.stringify({ type: 'session_meta', payload: { id: 'different-session' } }) +
-      '\n' +
-      JSON.stringify({
-        type: 'event_msg',
-        timestamp: new Date().toISOString(),
-        payload: { type: 'task_complete', turn_id: 'turn' },
-      }) +
-      '\n',
+    sessionHeader('different-session', project) + turnRecord('task_complete', 'turn'),
   );
   emit(JSON.stringify(input(project, { transcript_path: transcript })), manifest);
   await receiver.scan();
-  assert.deepEqual(
-    events.map((e) => e.turnId),
-    ['turn'],
-  );
+  assert.deepEqual(events, []);
   assert.deepEqual(terminals, []);
 });
 
@@ -679,14 +729,8 @@ test('a completed record older than the current observer cannot become unread th
   const transcript = path.join(directory, 'turn.jsonl');
   fs.writeFileSync(
     transcript,
-    JSON.stringify({ type: 'session_meta', payload: { id: 'session' } }) +
-      '\n' +
-      JSON.stringify({
-        type: 'event_msg',
-        timestamp: new Date(receiver.startedAt - 1000).toISOString(),
-        payload: { type: 'task_complete', turn_id: 'turn' },
-      }) +
-      '\n',
+    sessionHeader('session', project) +
+      turnRecord('task_complete', 'turn', receiver.startedAt - 1000),
   );
   emit(JSON.stringify(input(project, { transcript_path: transcript })), manifest);
   await receiver.scan();

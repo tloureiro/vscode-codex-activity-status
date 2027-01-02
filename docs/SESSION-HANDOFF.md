@@ -1,10 +1,18 @@
 # Session handoff
 
-Updated December 11, 2026. Read with `AGENTS.md` before resuming.
+Updated January 2, 2027. Read with `AGENTS.md` before resuming.
 
 ## Current product
 
-Version **0.5.2** carries forward the separate first-time **Set Up Project**, project maintenance
+Version **0.5.6** verifies the session's VS Code source, session ID and exact
+project folder before displaying hook activity. A tool running in another
+project can no longer start a turn there. The receiver drains queued transcript
+chunks without a polling delay. The status bar, title and optional panel show
+blue for recent activity, purple for completion and red for failure. Codex
+handles approvals and questions. Hook declarations and helpers are unchanged
+from 0.5.5. Valid global hooks take precedence over project hooks.
+
+The extension has separate first-time **Set Up Project**, project maintenance
 (**Manage Project Hooks**) and **Clean Up Legacy Integration** commands. Project setup
 requires explicit per-project consent and stays in the selected workspace.
 Codex manages trust in its own review UI. The old command IDs work for saved
@@ -41,7 +49,9 @@ in 0.5.2 match 0.5.1.
 
 ## Upstream boundary
 
-Current research matched official Codex extension `26.1209.21055`, bundled
+The latest disposable product test used official Codex extension
+`26.1218.151242`, bundled Codex `0.180.0-alpha.5.1` and VS Code `1.151.1`.
+The earlier integration study matched official Codex extension `26.1209.21055`, bundled
 Codex `0.177.0-alpha.2.1` and VS Code `1.150.0`. The installed compiled
 extension launches its own piped app-server and exposes no lifecycle API for
 other VS Code extensions. App-server has precise runtime notifications for its
@@ -58,7 +68,10 @@ upstream work. Leave reference snapshots under ignored `sources/`.
 The two-window deterministic VS Code fixture covered recent activity, confirmed
 completion in both windows, stale-event suppression for a newly opened window,
 separate acknowledgement, failure, missing-helper detection and recovery, the
-new model-request hook, global sound-hook equivalents and the optional panel.
+model-request hook, global sound-hook equivalents, blue status during a
+permission request and the optional panel. Synthetic receiver tests also
+cover cross-project tool activity, parent folders, CLI sessions, incomplete
+session headers and draining a large backlog.
 The additional isolated feasibility fixture covered interruption, a blocking
 question and missing/hung observer isolation. Both used localhost test responses
 and disposable homes without personal credentials or model requests.
