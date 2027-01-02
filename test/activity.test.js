@@ -259,6 +259,96 @@ test('state confirms outcomes, preserves unread state across reload, ignores lat
   assert.equal(state.summary(4020).state, 'interrupted');
 });
 
+function unreadHistory() {
+  return Array.from({ length: 128 }, (_, at) => ({
+    sessionId: 'history',
+    turnId: 'old-' + at,
+    at,
+    phase: 'finished',
+    terminal: true,
+    unread: true,
+  }));
+}
+
+test('128 restored unread outcomes allow working, finished and scoped acknowledgement', () => {
+  const saved = unreadHistory();
+  const state = new ActivityState(saved);
+  assert.equal(state.summary(1000).unread, 128);
+  assert.equal(state.summary(1000).state, 'idle');
+
+  state.accept(signal());
+  assert.equal(state.summary(1000).state, 'working');
+  assert.equal(state.summary(1000, 'session').state, 'working');
+  assert.equal(state.summary(1000, 'history').state, 'idle');
+  assert.equal(state.summary(1000).unread, 127);
+  assert.deepEqual(state.serialize(), saved.slice(1));
+
+  assert.equal(state.terminal('session', { type: 'task_complete', turn_id: 'turn' }, 1010), true);
+  assert.equal(state.summary(1010).state, 'finished');
+  assert.equal(state.summary(1010).unread, 128);
+  assert.equal(state.summary(1010, 'session').unread, 1);
+  const restored = new ActivityState(state.serialize());
+  assert.equal(restored.summary(1020).unread, 128);
+  assert.equal(restored.summary(1020).state, 'idle');
+
+  assert.equal(state.acknowledge('session'), true);
+  assert.equal(state.summary(1020).state, 'idle');
+  assert.equal(state.summary(1020, 'session').unread, 0);
+  assert.deepEqual(state.serialize(), saved.slice(1));
+  state.acknowledge();
+  assert.deepEqual(state.serialize(), []);
+});
+
+test('overflow evicts acknowledged then oldest completed turns before any live turn', () => {
+  const state = new ActivityState();
+  for (const sessionId of ['active', 'checking', 'stopping']) state.accept(signal({ sessionId }));
+  state.accept(signal({ sessionId: 'checking', event: 'Stop' }));
+  state.accept(signal({ sessionId: 'stopping', event: 'Interrupt' }));
+  for (let i = 0; i < 125; i++) {
+    const sessionId = 'done-' + i;
+    state.accept(signal({ sessionId }));
+    // The first turn started finishes last.
+    state.terminal(sessionId, { type: 'task_complete', turn_id: 'turn' }, 1200 - i);
+  }
+  state.acknowledge('done-0');
+  state.accept(signal({ turnId: 'new', at: 1300 }));
+  assert.equal(state.sessions().includes('done-0'), false);
+  assert.equal(state.summary(1300).unread, 124);
+  state.accept(signal({ turnId: 'next', event: 'PreModelRequest', at: 1310 }));
+  assert.equal(state.sessions().includes('done-124'), false);
+  assert.equal(state.summary(1310).unread, 123);
+  assert.equal(state.summary(1310, 'active').state, 'working');
+  assert.equal(state.summary(1310, 'checking').state, 'checking');
+  assert.equal(state.summary(1310, 'stopping').state, 'checking');
+  assert.equal(state.turns.size, 128);
+});
+
+test('all-active overflow keeps the newest 128 starts and accepts their completions', () => {
+  const state = new ActivityState();
+  for (let i = 0; i < 256; i++) state.accept(signal({ turnId: String(i), at: i }));
+  assert.equal(state.turns.size, 128);
+  assert.deepEqual(state.serialize(), []);
+  assert.equal(state.terminal('session', { turn_id: '127' }, 300), false);
+  for (let i = 128; i < 256; i++)
+    assert.equal(state.terminal('session', { turn_id: String(i) }, 300 + i), true);
+  assert.equal(state.summary(600).state, 'finished');
+  assert.equal(state.summary(600).unread, 128);
+  state.accept(signal());
+  assert.equal(state.summary(1000).state, 'working');
+  assert.equal(state.summary(1000).unread, 127);
+});
+
+test('oversized saved history keeps the newest valid unread outcomes by completion time', () => {
+  const saved = unreadHistory();
+  const state = new ActivityState([
+    ...saved,
+    { ...saved[0], turnId: 'older', at: -1 },
+    { ...saved[0], turnId: 'read', unread: false },
+    null,
+  ]);
+  assert.deepEqual(state.serialize(), saved);
+});
+
 test('an unread completion cannot mask a newer turn whose signals go quiet', () => {
   const state = new ActivityState();
   state.accept(signal());

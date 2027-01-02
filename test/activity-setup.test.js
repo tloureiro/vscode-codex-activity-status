@@ -7,6 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const { hash } = require('../src/project-hooks');
+const { emit } = require('../src/activity-helper');
 
 for (const initiallyEnabled of [true, false]) {
   test(`setup stays local when initially ${initiallyEnabled ? 'enabled' : 'disabled'}`, async (t) => {
@@ -29,6 +30,7 @@ for (const initiallyEnabled of [true, false]) {
     const errors = [];
     const executed = [];
     const disposable = { dispose() {} };
+    let activityTitle;
     let choice;
     let configuredEnabled = initiallyEnabled;
     let configurationChanged;
@@ -82,8 +84,9 @@ for (const initiallyEnabled of [true, false]) {
           commands.set(id, action);
           return disposable;
         },
-        executeCommand: async (id) => {
+        executeCommand: async (id, name, value) => {
           executed.push(id);
+          if (id === 'setContext' && name === 'codexActivityStatus') activityTitle = value;
         },
       },
     };
@@ -150,26 +153,54 @@ for (const initiallyEnabled of [true, false]) {
     const helperBytes = fs.readFileSync(helper);
     await sandbox.module.exports.deactivate();
     const activityKey = 'activityState.' + hash(root).slice(0, 24);
-    await context.workspaceState.update(activityKey, [
-      {
-        sessionId: 'earlier-session',
-        turnId: 'earlier-turn',
-        at: Date.now() - 60000,
-        phase: 'finished',
-        terminal: true,
-        unread: true,
-      },
-    ]);
+    const saved = Array.from({ length: 128 }, (_, i) => ({
+      sessionId: 'earlier-session',
+      turnId: 'earlier-' + i,
+      at: Date.now() - 60000 + i,
+      phase: 'finished',
+      terminal: true,
+      unread: true,
+    }));
+    await context.workspaceState.update(activityKey, saved);
     fs.unlinkSync(helper);
     api = await sandbox.module.exports.activate(context);
     assert.notEqual(api.presentation().title, 'Monitoring off', 'Local enablement survives reload');
     assert.equal(api.summary().state, 'idle');
-    assert.equal(api.summary().unread, 1);
+    assert.equal(api.summary().unread, 128);
     assert.equal(api.beacon().text, '$(pulse) Codex: unread outcomes');
     assert.equal(api.beacon().color, null);
     assert.equal(api.beacon().command, 'codexActivity.acknowledge');
+    await t.test('a new prompt at capacity persists eviction before completion', async (t) => {
+      const transcript = path.join(home, 'sessions/new.jsonl');
+      fs.mkdirSync(path.dirname(transcript));
+      const append = (type, payload) =>
+        fs.appendFileSync(
+          transcript,
+          JSON.stringify({ type, payload, timestamp: new Date().toISOString() }) + '\n',
+        );
+      append('session_meta', { id: 'new', cwd: root, source: 'vscode' });
+      const prompt = {
+        hook_event_name: 'UserPromptSubmit',
+        cwd: root,
+        session_id: 'new',
+        turn_id: 'turn',
+        transcript_path: transcript,
+      };
+      assert.equal(emit(JSON.stringify(prompt), api.setupStatus().manifest), true);
+      await t.waitFor(() => assert.equal(api.beacon().color, '#2864e8'), { timeout: 5000 });
+      await t.waitFor(() => assert.equal(memory.get(activityKey).length, 127), { timeout: 5000 });
+      assert.deepEqual(memory.get(activityKey), saved.slice(1));
+      assert.equal(activityTitle, 'working');
+      append('event_msg', { type: 'task_complete', turn_id: 'turn' });
+      await t.waitFor(() => assert.equal(api.beacon().color, '#8453d6'), { timeout: 5000 });
+      assert.equal(activityTitle, 'Finished');
+      assert.equal(api.summary().unread, 128);
+      assert.equal(api.beacon().command, 'codexActivity.acknowledge');
+    });
     await commands.get('codexActivity.acknowledge')();
     assert.equal(api.summary().unread, 0);
+    assert.equal(api.beacon().color, null);
+    await t.waitFor(() => assert.equal(activityTitle, ''));
     assert.equal(memory.get(activityKey).length, 0);
     assert.deepEqual(fs.readFileSync(helper), helperBytes);
     assert.equal(prompts.length, 2, 'Reload and helper recovery never show a consent dialog');

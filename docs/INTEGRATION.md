@@ -114,10 +114,14 @@ A new receiver skips
 earlier event files, and expired events, leases and abandoned temporary lease files are pruned while a receiver runs. A window opened
 mid-turn can learn about that turn from a new model request. A completion
 timestamp before the receiver starts cannot make a late hook create an unread
-completion. Old inspections and acknowledged outcomes are discarded from
-workspace storage. Unread confirmed outcomes persist until acknowledged or
-cleared. After reopening, saved outcomes appear as **Unread outcomes** until
-new activity takes precedence or the user acknowledges them.
+completion.
+
+Each project keeps up to 128 turns per workspace. When a new turn needs room,
+the extension drops an acknowledged outcome first, then the oldest unread
+outcome by completion time. If all turns are live, the earliest one added
+makes room for the new turn. Only retained unread outcomes persist in workspace
+storage. After reopening, they appear as **Unread outcomes** until new activity
+takes precedence or the user acknowledges them.
 
 `PreModelRequest` supplies another positive activity signal, including a new
 model request after a Stop hook asks Codex to continue. It describes an attempt

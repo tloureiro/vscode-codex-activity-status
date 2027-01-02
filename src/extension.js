@@ -120,7 +120,8 @@ async function activate(context) {
       render();
     }
   }
-  function persist() {
+  function persist(project) {
+    project.dirty = true;
     clearTimeout(saveTimer);
     if (!disposed) saveTimer = setTimeout(() => save().catch(() => {}), 700);
   }
@@ -166,10 +167,10 @@ async function activate(context) {
             name: folder.name,
             key,
             state,
-            dirty: Array.isArray(saved) && saved.length !== state.serialize().length,
+            dirty: false,
           };
           projects.set(id, project);
-          if (project.dirty) persist();
+          if (Array.isArray(saved) && saved.length !== state.serialize().length) persist(project);
         }
         project.health = global
           ? {
@@ -213,7 +214,8 @@ async function activate(context) {
               installation,
               (event) => {
                 if (disposed || !settings().enabled) return;
-                project.state.accept(event);
+                const evicted = project.state.accept(event);
+                if (evicted?.unread) persist(project);
                 record(event.event, {
                   project: project.name,
                   sessionId: event.sessionId,
@@ -224,10 +226,7 @@ async function activate(context) {
                 if (disposed || !settings().enabled) return;
                 if (project.state.terminal(sessionId, payload, at, unread)) {
                   record('terminal', { project: project.name, sessionId, turnId: payload.turn_id });
-                  if (unread) {
-                    project.dirty = true;
-                    persist();
-                  }
+                  if (unread) persist(project);
                 }
               },
               {

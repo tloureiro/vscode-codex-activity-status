@@ -4,7 +4,12 @@ Updated January 2, 2027. Read with `AGENTS.md` before resuming.
 
 ## Current product
 
-Version **0.5.6** verifies the session's VS Code source, session ID and exact
+Version **0.5.8** keeps new activity visible even after restoring 128 unread
+outcomes. A full history drops acknowledged outcomes first, then the oldest
+unread outcomes. Existing workspaces recover on the next turn after the
+extension reloads. Hook definitions and the workspace storage format are unchanged.
+
+The receiver verifies the session's VS Code source, session ID and exact
 project folder before displaying hook activity. A tool running in another
 project can no longer start a turn there. The receiver drains queued transcript
 chunks without a polling delay. The status bar, title and optional panel show

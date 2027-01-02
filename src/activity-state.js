@@ -6,11 +6,23 @@ const keyOf = (sessionId, turnId) => sessionId + '\0' + turnId;
 const startsTurn = (event) =>
   event === 'UserPromptSubmit' || event === 'PreModelRequest' || event === 'TranscriptTurnStarted';
 
+function evictionCandidate(turns) {
+  let oldestUnread;
+  for (const turn of turns.values()) {
+    if (!turn.terminal) continue;
+    if (!turn.unread) return turn;
+    // Turns can finish in a different order than they started.
+    if (!oldestUnread || turn.at < oldestUnread.at) oldestUnread = turn;
+  }
+  // Only drop the first live turn when every slot is live.
+  return oldestUnread ?? turns.values().next().value;
+}
+
 class ActivityState {
   constructor(saved = []) {
     this.turns = new Map();
     this.connected = false;
-    for (const turn of (Array.isArray(saved) ? saved : []).slice(-MAX_TURNS)) {
+    for (const turn of Array.isArray(saved) ? saved : []) {
       if (
         turn?.terminal === true &&
         turn.unread === true &&
@@ -19,8 +31,15 @@ class ActivityState {
         Number.isFinite(turn.at) &&
         TERMINAL_PHASES.has(turn.phase)
       )
-        this.turns.set(keyOf(turn.sessionId, turn.turnId), { ...turn, restored: true });
+        this.add({ ...turn, restored: true });
     }
+  }
+  add(turn) {
+    this.turns.set(keyOf(turn.sessionId, turn.turnId), turn);
+    if (this.turns.size <= MAX_TURNS) return;
+    const evicted = evictionCandidate(this.turns);
+    this.turns.delete(keyOf(evicted.sessionId, evicted.turnId));
+    return evicted;
   }
   accept(event) {
     if (event.event === 'SessionStart') {
@@ -28,26 +47,16 @@ class ActivityState {
       return;
     }
     if (!event.turnId || event.event === 'PermissionRequest') return;
-    const key = keyOf(event.sessionId, event.turnId);
-    let turn = this.turns.get(key);
+    const turn = this.turns.get(keyOf(event.sessionId, event.turnId));
     if (!turn) {
       if (!startsTurn(event.event)) return;
       this.connected = true;
-      turn = {
+      return this.add({
         sessionId: event.sessionId,
         turnId: event.turnId,
         at: event.at,
         phase: 'working',
-      };
-      this.turns.set(key, turn);
-      if (this.turns.size > MAX_TURNS) {
-        const entries = [...this.turns];
-        const evict =
-          entries.find(([, value]) => value.terminal && !value.unread) ||
-          entries.find(([, value]) => !value.unread) ||
-          entries[0];
-        this.turns.delete(evict[0]);
-      }
+      });
     }
     if (turn.terminal || event.at < turn.at || turn.phase === 'stopping') return;
     if (event.event === 'Interrupt') turn.phase = 'stopping';

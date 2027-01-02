@@ -2,7 +2,7 @@
   "name": "codex-activity-status",
   "displayName": "Codex Activity",
   "description": "A colored status-bar beacon for Codex activity, with user or project hooks and an optional detail panel.",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "publisher": "tloureiro",
   "license": "MIT",
   "engines": {
